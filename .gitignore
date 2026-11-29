@@ -1,0 +1,4 @@
+.deps/
+models/tts/*.st3
+node_modules/
+reports/*.local.*

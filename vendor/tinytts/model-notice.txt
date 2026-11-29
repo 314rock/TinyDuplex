@@ -1,0 +1,13 @@
+The tinyTTS ST3 profiles are modified distributions of Supertone Supertonic 3.
+Copyright (c) 2026 Supertone Inc. (original model and voice presets).
+
+Source: https://huggingface.co/Supertone/supertonic-3/tree/724fb5abbf5502583fb520898d45929e62f02c0b
+Modification: tinyTTS converts the ONNX inference graphs and voice presets to
+ST3. Small, Compact, Balanced and INT8 quantize or narrow some weights. FP32
+preserves floating-point weight precision. The profiles are derived from the
+original model and are supplied under the BigScience Open RAIL-M License.
+
+The model and its use are subject to Section III, paragraph 5 and the use
+restrictions in Attachment A. The complete license is in model-license.txt.
+This notice and the license apply to each model listed in assets/models.json.
+The catalogue gives the exact byte length and SHA-256 of each published file.

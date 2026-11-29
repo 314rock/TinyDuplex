@@ -1,0 +1,21 @@
+{
+  "tinyasr": {
+    "commit": "e034289132667fa8e87dd8d474a4dc59d447b2dc",
+    "files": {
+      "vendor/tinyasr/tinyasr.wasm": "2c9644dbceb1277ccc01d6048120d63ed4a58664c20566be7cae292b7e7b0353",
+      "vendor/tinyasr/tinyasr-relaxed.wasm": "fa47f7961c87cd015fdd1a2e4e5b7cad97cc33a83fc28b44da1a24816f5e6a4e",
+      "models/asr/en-ru-uk.tzf.gz": "5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53",
+      "models/asr/silero_vad.onnx.gz": "cf8770c9376f65ffb8c6667bbca0edb993d9768902b3a0200b1041bcb16adaa4"
+    }
+  },
+  "tinytts": {
+    "sdkCommit": "17145251b0b1ed8c4daf0f3095798c281f759e63",
+    "weightsRevision": "8dd77ff5e6f4b57282f76c676cd70379b08f2fd5",
+    "weightsUrl": "https://huggingface.co/Iam314rock/supertonic-3-st3/resolve/8dd77ff5e6f4b57282f76c676cd70379b08f2fd5/small.st3",
+    "files": {
+      "vendor/tinytts/assets/tinytts-simd128.wasm": "137018cfd6b614c7d59d72626ab9b52a1c0527cac7e64fd600eaa6d5904e6f90",
+      "vendor/tinytts/assets/tinytts-relaxed-simd.wasm": "b092e35e7dd6dd05f86c86dc00eae0a3d8c5e2dcac6acd408c915705cff94205",
+      "models/tts/small.st3": "1bcd435803c1c9d806a2dfc6799d6fbac0a928b9dca7435d141b45d8f62afafc"
+    }
+  }
+}

@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="uk">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>TinyDuplex · Голосова лабораторія</title>
+  <link rel="stylesheet" href="styles.css">
+  <script type="module" src="src/app.mjs"></script>
+</head>
+<body>
+  <header class="masthead shell">
+    <a class="brand" href="./"><span class="brandmark" aria-hidden="true">╎╵╿╎</span> TinyDuplex</a>
+    <span class="edition">Експеримент 0.1</span>
+  </header>
+  <main class="shell">
+    <section class="intro">
+      <h1>Голосова лабораторія</h1>
+      <p>Розмова українською в реальному часі з локальним розпізнаванням і синтезом.</p>
+    </section>
+    <div class="workspace">
+      <section class="panel console" aria-labelledby="session-title">
+        <div class="section-head"><h2 id="session-title">Розмова</h2><span id="mic-badge" class="status">Мікрофон вимкнено</span></div>
+        <div class="scope" aria-hidden="true"><div id="wave" class="wave"></div><div class="scope-label"><span>−</span><span>ВХІДНИЙ СИГНАЛ</span><span>+</span></div></div>
+        <div class="controls">
+          <button class="primary" id="start" type="button">Почати розмову</button>
+          <button id="stop" type="button" disabled>Завершити</button>
+          <button id="mute" type="button" aria-pressed="false" disabled>Вимкнути мікрофон</button>
+          <button id="interrupt" type="button" disabled>Перебити</button>
+        </div>
+        <p id="action" class="action" role="status">Готово до запуску</p>
+        <div class="transcript">
+          <div class="section-head"><h3>Транскрипція</h3><button id="clear" class="quiet" type="button" disabled>Очистити</button></div>
+          <div id="history" class="history" role="log" aria-label="Завершені репліки"></div>
+          <p class="line"><span>Ви</span><span><span id="committed"></span> <span id="partial" class="provisional"></span></span></p>
+          <p class="line"><span>Асистент</span><span id="reply" class="provisional"></span></p>
+        </div>
+      </section>
+      <aside class="panel settings" aria-labelledby="settings-title">
+        <h2 id="settings-title">Налаштування</h2>
+        <fieldset id="session-settings">
+          <label>Режим<select id="mode"><option value="A">A · Звичайний каскад</option><option value="B" selected>B · Локальне керування</option><option value="C">C · Semantic Duplex</option><option value="D">D · Predictive Duplex</option><option disabled>E · MaAI / VAP недоступний</option></select></label>
+          <label>Темп<select id="pace"><option value="conservative">Обережний</option><option value="balanced">Збалансований</option><option value="responsive" selected>Швидкий</option></select></label>
+          <div class="pair">
+            <label>Мова<select id="language"><option value="uk" selected>Українська</option><option value="en">English</option><option value="ru">Русский</option></select></label>
+            <label>Голос<select id="voice"><option selected>M1</option><option>M2</option><option>M3</option><option>M4</option><option>M5</option><option>F1</option><option>F2</option><option>F3</option><option>F4</option><option>F5</option></select></label>
+          </div>
+          <label>Ключ OpenRouter<input id="key" type="password" placeholder="sk-or-v1-…" autocomplete="off" spellcheck="false"></label>
+          <p class="note">Без ключа асистент локально повторює розпізнане. З ключем OpenRouter отримує текст і стан розмови. Аудіо обробляється на пристрої.</p>
+          <label>Decisions<select id="decision"><option value="typesafe/jev-1.14">TypeSafe Jev 1.14</option><option value="baseten/joey-1">Baseten Joey 1</option><option value="perplexity/pplx-decider-flash-v1.3:free">Perplexity Decider Flash V1.3 (free)</option><option value="perplexity/pplx-decider-flash-v1.2">Perplexity Decider Flash V1.2</option></select></label>
+          <label>Розмовна модель<input id="llm" value="google/gemini-3.1-flash-lite" spellcheck="false"></label>
+          <details>
+            <summary>Параметри розмови</summary>
+            <div class="pair">
+              <label>Поріг EOU<input id="eou" type="number" min="0.1" max="0.99" step="0.01" value="0.62"></label>
+              <label>Поріг VAD (RMS)<input id="vad" type="number" min="0.001" max="0.2" step="0.001" value="0.012"></label>
+            </div>
+            <label>Інтервал реакцій<select id="cooldown"><option value="0">Вимкнено</option><option value="5000" selected>Від 5 секунд</option><option value="9000">Від 9 секунд</option></select></label>
+            <label class="check"><input id="speculate" type="checkbox"> Спекулятивна генерація у режимі D</label>
+            <label>Системна інструкція<textarea id="prompt" rows="4"></textarea></label>
+          </details>
+        </fieldset>
+      </aside>
+    </div>
+    <div class="observability">
+      <section class="panel" aria-labelledby="decision-title">
+        <div class="section-head"><h2 id="decision-title">Діагностика рішень</h2><span class="status" id="decision-state">Очікування</span></div>
+        <dl id="signals" class="signals"></dl>
+        <div id="probabilities" class="probabilities"></div>
+        <details><summary>Хронологія</summary><ol id="timeline" class="timeline"></ol></details>
+      </section>
+      <section class="panel" aria-labelledby="bench-title">
+        <h2 id="bench-title">Вимірювання</h2>
+        <div id="metrics" class="metrics note">Метрики з’являться після запуску.</div>
+        <div class="controls exports"><button id="export-json" type="button">JSON</button><button id="export-csv" type="button">CSV</button></div>
+        <details>
+          <summary>Порівняння на сценаріях</summary>
+          <p class="note">108 синтетичних сценаріїв українською, англійською та російською. Хмарний прогін використовує ключ OpenRouter.</p>
+          <div class="controls"><button id="bench-local" type="button">Локальні правила</button><button id="bench-cloud" type="button">Усі моделі</button><button id="bench-stop" type="button" disabled>Зупинити</button></div>
+          <pre id="bench-result" class="bench-result" aria-live="polite"></pre>
+        </details>
+      </section>
+    </div>
+    <details class="panel studio" id="studio"><summary>Студія коротких реакцій</summary>
+      <fieldset id="studio-fields">
+        <div class="studio-inputs">
+          <label>Мова<select id="cue-language"><option value="uk">Українська</option><option value="en">English</option><option value="ru">Русский</option></select></label>
+          <label>Голос<select id="cue-voice"></select></label>
+          <label>Категорія<select id="cue-category"><option value="neutral_mhm">Нейтральна</option><option value="attentive_ack">Уважне слухання</option><option value="invite_continue">Запрошення продовжити</option></select></label>
+          <label>Фраза<input id="cue-text" maxlength="90" value="Угу."></label>
+        </div>
+        <div class="controls"><button id="cue-generate" type="button">Згенерувати 3 варіанти</button><label class="file">Імпортувати WAV<input id="cue-import" type="file" accept=".wav,audio/wav"></label><button id="cue-export" type="button">Експорт маніфесту</button></div>
+        <p class="note" id="cue-status" role="status"></p>
+        <ul id="cue-list" class="cue-list"></ul>
+      </fieldset>
+    </details>
+  </main>
+</body>
+</html>

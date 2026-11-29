@@ -1,0 +1,362 @@
+[
+  {
+    "id": "uk_neutral_mhm_1_1",
+    "file": "uk/uk_neutral_mhm_1_1.wav",
+    "language": "uk",
+    "voice": "M1",
+    "category": "neutral_mhm",
+    "text": "М-м.",
+    "duration_ms": 386,
+    "approved": false
+  },
+  {
+    "id": "uk_neutral_mhm_1_2",
+    "file": "uk/uk_neutral_mhm_1_2.wav",
+    "language": "uk",
+    "voice": "M1",
+    "category": "neutral_mhm",
+    "text": "М-м.",
+    "duration_ms": 367,
+    "approved": false
+  },
+  {
+    "id": "uk_neutral_mhm_1_3",
+    "file": "uk/uk_neutral_mhm_1_3.wav",
+    "language": "uk",
+    "voice": "M1",
+    "category": "neutral_mhm",
+    "text": "М-м.",
+    "duration_ms": 350,
+    "approved": false
+  },
+  {
+    "id": "uk_neutral_mhm_2_1",
+    "file": "uk/uk_neutral_mhm_2_1.wav",
+    "language": "uk",
+    "voice": "M1",
+    "category": "neutral_mhm",
+    "text": "Угу.",
+    "duration_ms": 366,
+    "approved": true
+  },
+  {
+    "id": "uk_neutral_mhm_2_2",
+    "file": "uk/uk_neutral_mhm_2_2.wav",
+    "language": "uk",
+    "voice": "M1",
+    "category": "neutral_mhm",
+    "text": "Угу.",
+    "duration_ms": 413,
+    "approved": false
+  },
+  {
+    "id": "uk_neutral_mhm_2_3",
+    "file": "uk/uk_neutral_mhm_2_3.wav",
+    "language": "uk",
+    "voice": "M1",
+    "category": "neutral_mhm",
+    "text": "Угу.",
+    "duration_ms": 342,
+    "approved": false
+  },
+  {
+    "id": "uk_attentive_ack_1_1",
+    "file": "uk/uk_attentive_ack_1_1.wav",
+    "language": "uk",
+    "voice": "M1",
+    "category": "attentive_ack",
+    "text": "Я слухаю.",
+    "duration_ms": 689,
+    "approved": false
+  },
+  {
+    "id": "uk_attentive_ack_1_2",
+    "file": "uk/uk_attentive_ack_1_2.wav",
+    "language": "uk",
+    "voice": "M1",
+    "category": "attentive_ack",
+    "text": "Я слухаю.",
+    "duration_ms": 693,
+    "approved": false
+  },
+  {
+    "id": "uk_attentive_ack_1_3",
+    "file": "uk/uk_attentive_ack_1_3.wav",
+    "language": "uk",
+    "voice": "M1",
+    "category": "attentive_ack",
+    "text": "Я слухаю.",
+    "duration_ms": 522,
+    "approved": false
+  },
+  {
+    "id": "uk_invite_continue_1_1",
+    "file": "uk/uk_invite_continue_1_1.wav",
+    "language": "uk",
+    "voice": "M1",
+    "category": "invite_continue",
+    "text": "Продовжуй.",
+    "duration_ms": 584,
+    "approved": false
+  },
+  {
+    "id": "uk_invite_continue_1_2",
+    "file": "uk/uk_invite_continue_1_2.wav",
+    "language": "uk",
+    "voice": "M1",
+    "category": "invite_continue",
+    "text": "Продовжуй.",
+    "duration_ms": 543,
+    "approved": false
+  },
+  {
+    "id": "uk_invite_continue_1_3",
+    "file": "uk/uk_invite_continue_1_3.wav",
+    "language": "uk",
+    "voice": "M1",
+    "category": "invite_continue",
+    "text": "Продовжуй.",
+    "duration_ms": 518,
+    "approved": false
+  },
+  {
+    "id": "en_neutral_mhm_1_1",
+    "file": "en/en_neutral_mhm_1_1.wav",
+    "language": "en",
+    "voice": "M1",
+    "category": "neutral_mhm",
+    "text": "Mm-hm.",
+    "duration_ms": 341,
+    "approved": false
+  },
+  {
+    "id": "en_neutral_mhm_1_2",
+    "file": "en/en_neutral_mhm_1_2.wav",
+    "language": "en",
+    "voice": "M1",
+    "category": "neutral_mhm",
+    "text": "Mm-hm.",
+    "duration_ms": 373,
+    "approved": false
+  },
+  {
+    "id": "en_neutral_mhm_1_3",
+    "file": "en/en_neutral_mhm_1_3.wav",
+    "language": "en",
+    "voice": "M1",
+    "category": "neutral_mhm",
+    "text": "Mm-hm.",
+    "duration_ms": 358,
+    "approved": false
+  },
+  {
+    "id": "en_neutral_mhm_2_1",
+    "file": "en/en_neutral_mhm_2_1.wav",
+    "language": "en",
+    "voice": "M1",
+    "category": "neutral_mhm",
+    "text": "Mhm.",
+    "duration_ms": 404,
+    "approved": true
+  },
+  {
+    "id": "en_neutral_mhm_2_2",
+    "file": "en/en_neutral_mhm_2_2.wav",
+    "language": "en",
+    "voice": "M1",
+    "category": "neutral_mhm",
+    "text": "Mhm.",
+    "duration_ms": 447,
+    "approved": false
+  },
+  {
+    "id": "en_neutral_mhm_2_3",
+    "file": "en/en_neutral_mhm_2_3.wav",
+    "language": "en",
+    "voice": "M1",
+    "category": "neutral_mhm",
+    "text": "Mhm.",
+    "duration_ms": 375,
+    "approved": false
+  },
+  {
+    "id": "en_attentive_ack_1_1",
+    "file": "en/en_attentive_ack_1_1.wav",
+    "language": "en",
+    "voice": "M1",
+    "category": "attentive_ack",
+    "text": "I'm listening.",
+    "duration_ms": 560,
+    "approved": false
+  },
+  {
+    "id": "en_attentive_ack_1_2",
+    "file": "en/en_attentive_ack_1_2.wav",
+    "language": "en",
+    "voice": "M1",
+    "category": "attentive_ack",
+    "text": "I'm listening.",
+    "duration_ms": 521,
+    "approved": false
+  },
+  {
+    "id": "en_attentive_ack_1_3",
+    "file": "en/en_attentive_ack_1_3.wav",
+    "language": "en",
+    "voice": "M1",
+    "category": "attentive_ack",
+    "text": "I'm listening.",
+    "duration_ms": 458,
+    "approved": false
+  },
+  {
+    "id": "en_invite_continue_1_1",
+    "file": "en/en_invite_continue_1_1.wav",
+    "language": "en",
+    "voice": "M1",
+    "category": "invite_continue",
+    "text": "Go on.",
+    "duration_ms": 413,
+    "approved": false
+  },
+  {
+    "id": "en_invite_continue_1_2",
+    "file": "en/en_invite_continue_1_2.wav",
+    "language": "en",
+    "voice": "M1",
+    "category": "invite_continue",
+    "text": "Go on.",
+    "duration_ms": 431,
+    "approved": false
+  },
+  {
+    "id": "en_invite_continue_1_3",
+    "file": "en/en_invite_continue_1_3.wav",
+    "language": "en",
+    "voice": "M1",
+    "category": "invite_continue",
+    "text": "Go on.",
+    "duration_ms": 363,
+    "approved": false
+  },
+  {
+    "id": "ru_neutral_mhm_1_1",
+    "file": "ru/ru_neutral_mhm_1_1.wav",
+    "language": "ru",
+    "voice": "M1",
+    "category": "neutral_mhm",
+    "text": "М-м.",
+    "duration_ms": 376,
+    "approved": false
+  },
+  {
+    "id": "ru_neutral_mhm_1_2",
+    "file": "ru/ru_neutral_mhm_1_2.wav",
+    "language": "ru",
+    "voice": "M1",
+    "category": "neutral_mhm",
+    "text": "М-м.",
+    "duration_ms": 271,
+    "approved": false
+  },
+  {
+    "id": "ru_neutral_mhm_1_3",
+    "file": "ru/ru_neutral_mhm_1_3.wav",
+    "language": "ru",
+    "voice": "M1",
+    "category": "neutral_mhm",
+    "text": "М-м.",
+    "duration_ms": 303,
+    "approved": false
+  },
+  {
+    "id": "ru_neutral_mhm_2_1",
+    "file": "ru/ru_neutral_mhm_2_1.wav",
+    "language": "ru",
+    "voice": "M1",
+    "category": "neutral_mhm",
+    "text": "Угу.",
+    "duration_ms": 350,
+    "approved": true
+  },
+  {
+    "id": "ru_neutral_mhm_2_2",
+    "file": "ru/ru_neutral_mhm_2_2.wav",
+    "language": "ru",
+    "voice": "M1",
+    "category": "neutral_mhm",
+    "text": "Угу.",
+    "duration_ms": 392,
+    "approved": false
+  },
+  {
+    "id": "ru_neutral_mhm_2_3",
+    "file": "ru/ru_neutral_mhm_2_3.wav",
+    "language": "ru",
+    "voice": "M1",
+    "category": "neutral_mhm",
+    "text": "Угу.",
+    "duration_ms": 315,
+    "approved": false
+  },
+  {
+    "id": "ru_attentive_ack_1_1",
+    "file": "ru/ru_attentive_ack_1_1.wav",
+    "language": "ru",
+    "voice": "M1",
+    "category": "attentive_ack",
+    "text": "Я слушаю.",
+    "duration_ms": 662,
+    "approved": false
+  },
+  {
+    "id": "ru_attentive_ack_1_2",
+    "file": "ru/ru_attentive_ack_1_2.wav",
+    "language": "ru",
+    "voice": "M1",
+    "category": "attentive_ack",
+    "text": "Я слушаю.",
+    "duration_ms": 649,
+    "approved": false
+  },
+  {
+    "id": "ru_attentive_ack_1_3",
+    "file": "ru/ru_attentive_ack_1_3.wav",
+    "language": "ru",
+    "voice": "M1",
+    "category": "attentive_ack",
+    "text": "Я слушаю.",
+    "duration_ms": 516,
+    "approved": false
+  },
+  {
+    "id": "ru_invite_continue_1_1",
+    "file": "ru/ru_invite_continue_1_1.wav",
+    "language": "ru",
+    "voice": "M1",
+    "category": "invite_continue",
+    "text": "Продолжай.",
+    "duration_ms": 640,
+    "approved": false
+  },
+  {
+    "id": "ru_invite_continue_1_2",
+    "file": "ru/ru_invite_continue_1_2.wav",
+    "language": "ru",
+    "voice": "M1",
+    "category": "invite_continue",
+    "text": "Продолжай.",
+    "duration_ms": 603,
+    "approved": false
+  },
+  {
+    "id": "ru_invite_continue_1_3",
+    "file": "ru/ru_invite_continue_1_3.wav",
+    "language": "ru",
+    "voice": "M1",
+    "category": "invite_continue",
+    "text": "Продолжай.",
+    "duration_ms": 511,
+    "approved": false
+  }
+]
