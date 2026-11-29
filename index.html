@@ -55,14 +55,33 @@
               <label>Поріг EOU<input id="eou" type="number" min="0.1" max="0.99" step="0.01" value="0.62"></label>
               <label>Поріг VAD (RMS)<input id="vad" type="number" min="0.001" max="0.2" step="0.001" value="0.012"></label>
             </div>
-            <label>Інтервал реакцій<select id="cooldown"><option value="0">Вимкнено</option><option value="5000" selected>Від 5 секунд</option><option value="9000">Від 9 секунд</option></select></label>
-            <label>Спекуляція у режимі D<select id="speculate">
+            <label>Інтервал реакцій<select id="cooldown"><option value="0">Вимкнено</option><option value="-1" selected>За профілем</option><option value="3500">Від 3,5 секунди</option><option value="5000">Від 5 секунд</option><option value="9000">Від 9 секунд</option></select></label>
+            <label>Профіль дуплексу<select id="duplex-profile">
+              <option value="A">A · Базовий каскад</option><option value="B">B · Прогноз коротких реакцій</option>
+              <option value="C">C · Перебивання й EchoGuard</option><option value="D">D · Попередній текст</option>
+              <option value="E">E · Попередній PCM</option><option value="F" selected>F · Адаптивний дуплекс</option>
+            </select></label>
+            <label>Природність<select id="naturalness"><option value="conservative">Стримана</option><option value="natural" selected>Природна</option><option value="expressive">Виразна</option></select></label>
+            <details>
+              <summary>Калібрування коротких реакцій</summary>
+              <div class="pair">
+                <label>Мовлення від, мс<input id="cue-speech-ms" type="number" min="400" max="8000" value="1800"></label>
+                <label>Дозвіл чинний, мс<input id="cue-ttl-ms" type="number" min="200" max="3000" value="1500"></label>
+                <label>Пауза від, мс<input id="cue-min-ms" type="number" min="40" max="700" value="100"></label>
+                <label>Пауза до, мс<input id="cue-max-ms" type="number" min="100" max="1600" value="700"></label>
+                <label>Поріг доречності<input id="cue-threshold" type="number" min="0" max="1" step="0.01" placeholder="За профілем"></label>
+                <label>Поріг прогнозу<input id="cue-upcoming" type="number" min="0" max="1" step="0.01" value="0.55"></label>
+                <label>Реакцій на 15 с<input id="cue-limit" type="number" min="1" max="6" placeholder="За профілем"></label>
+                <label>Нейтральне накладення<select id="cue-overlap"><option value="auto">За профілем</option><option value="on">Дозволено</option><option value="off">Вимкнено</option></select></label>
+              </div>
+            </details>
+            <label>Спекуляція у базовому профілі D<select id="speculate">
               <option value="A">A · Послідовно</option><option value="B">B · Текст паралельно з Decisions</option>
               <option value="C">C · Текст за раннім прогнозом</option><option value="D">D · Текст і перший PCM</option>
               <option value="E">E · Адаптивно з перевіркою Jev</option>
             </select></label>
             <label>Схема Decisions<select id="decision-schema"><option value="independent">Окремі оцінки</option><option value="legacy">Спільний next_action</option></select></label>
-            <label>Межа черги ASR<select id="asr-queue"><option value="400">400 мс</option><option value="800">800 мс</option><option value="1600">1600 мс</option></select></label>
+            <label>Межа черги ASR<select id="asr-queue"><option value="400">400 мс</option><option value="800" selected>800 мс</option><option value="1600">1600 мс</option></select></label>
             <label>Системна інструкція<textarea id="prompt" rows="4"></textarea></label>
           </details>
         </fieldset>
@@ -102,9 +121,10 @@
           <pre id="bench-result" class="bench-result" aria-live="polite"></pre>
         </details>
         <details>
-          <summary>Стратегії A–E на однакових записах</summary>
+          <summary>Порівняння дуплексу на однакових записах</summary>
           <p class="note">100 українських записів на стратегію. Мікрофон вимкнено. Запуск надсилає транскрипції до OpenRouter і може витрачати кредити.</p>
           <label>Стратегії<select id="replay-modes">
+            <option value="duplex:ABCDEF">Профілі дуплексу A–F</option><option value="duplex:AF">Базовий і адаптивний дуплекс (A/F)</option>
             <option value="ABCDE">Усі A–E</option><option value="AB">A і B</option><option value="AC">A і C</option>
             <option value="AD">A і D</option><option value="AE">A і E</option>
           </select></label>

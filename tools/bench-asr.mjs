@@ -6,6 +6,7 @@ import { ASR_FRAME_MS, ASR_QUEUE_MS, Duplex } from '../src/duplex.mjs';
 
 const workerUrl = new URL('./wasm-bench.worker.mjs', import.meta.url);
 const tts = new Worker(workerUrl, { workerData: 'tts' });
+const profile = process.argv.includes('--priority') ? 'F' : 'A';
 const wall = () => performance.timeOrigin + performance.now();
 let sequence = 0;
 
@@ -50,7 +51,7 @@ async function run(blocks, limit, withTts) {
     asr.postMessage({ type: 'init', language: 'uk', epoch: 1 });
     const [message] = await ready;
     if (message.type !== 'ready') throw new Error(message.detail ?? 'ASR initialization failed');
-    const engine = new Duplex({ mode: 'B', language: 'uk', asrQueueMs: limit }, { update() {} });
+    const engine = new Duplex({ mode: 'B', language: 'uk', asrQueueMs: limit, duplexProfile: profile }, { update() {} });
     engine.worker = asr;
     engine.capture = { port: { postMessage() {} } };
     let workerError;
@@ -68,19 +69,20 @@ async function run(blocks, limit, withTts) {
       if (withTts && [20, 55, 95, 135].includes(i)) {
         synthesis.push(synthesize('Почнімо з простого кроку. Спершу перевіримо час, а потім спокійно продовжимо розмову.'));
       }
-      const full = engine.pendingFrames * ASR_FRAME_MS >= limit;
-      if (full) drops.push({ at: wall(), speech });
-      engine.captureEvent({ type: 'pcm', at: delivery / 1000, pcm: block.slice(), speech });
+      const before = engine.metrics.counts.asr_dropped_frames ?? 0;
+      engine.captureEvent({ type: 'pcm', at: delivery / 1000, sequence: i + 1, pcm: block.slice(), speech });
+      if ((engine.metrics.counts.asr_dropped_frames ?? 0) > before) drops.push(wall());
     }
     const deadline = performance.now() + 5000;
-    while (engine.pendingFrames && performance.now() < deadline) await sleep(10);
-    if (workerError || engine.pendingFrames) throw new Error(workerError ?? 'ASR queue did not drain');
+    while ((engine.pendingFrames || engine.asrBacklog.length) && performance.now() < deadline) await sleep(10);
+    if (workerError || engine.pendingFrames || engine.asrBacklog.length) throw new Error(workerError ?? 'ASR queue did not drain');
     const windows = (await Promise.all(synthesis)).map(({ startedAt, endedAt }) => ({ startedAt, endedAt }));
     const report = engine.metrics.report();
-    return { limit_ms: limit, parallel_tts: withTts, input_frames: blocks.length,
+    return { profile, limit_ms: limit, parallel_tts: withTts, input_frames: blocks.length,
       omitted_speech_frames: report.counts.asr_dropped_vad_speech ?? 0,
       omitted_quiet_frames: report.counts.asr_dropped_vad_quiet ?? 0,
-      omitted_during_tts_wasm: drops.filter(({ at }) => windows.some(({ startedAt, endedAt }) => at >= startedAt && at <= endedAt)).length,
+      omitted_during_tts_wasm: drops.filter(at => windows.some(({ startedAt, endedAt }) => at >= startedAt && at <= endedAt)).length,
+      largest_input_gap_ms: report.peaks.asr_largest_input_gap_ms ?? 0,
       peak_pending_ms: report.peaks.asr_queue_audio_ms, queue: report.latency.asr_worker_queue_ms,
       wasm: report.latency.asr_wasm_push_ms, with_eou_or_commit: report.latency.asr_push_with_eou_or_commit_ms ?? null,
       tts_jobs: windows.length };
@@ -100,5 +102,6 @@ try {
   }
   const output = new URL('../reports/', import.meta.url);
   await mkdir(output, { recursive: true });
-  await writeFile(new URL('asr-matrix.local.json', output), JSON.stringify({ environment: 'Node Worker threads, real-time feed of synthetic audio', rows }, null, 2));
+  const name = profile === 'F' ? 'asr-priority-matrix.local.json' : 'asr-matrix.local.json';
+  await writeFile(new URL(name, output), JSON.stringify({ environment: 'Node Worker threads, real-time feed of synthetic audio', rows }, null, 2));
 } finally { await tts.terminate(); }

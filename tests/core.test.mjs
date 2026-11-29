@@ -116,11 +116,11 @@ test('Session metadata preserves mode D and the two configured routes after clea
   assert.equal(settings.key, '');
   const report = engine.metrics.report();
   assert.deepEqual(report.session, { mode: 'D', llm: 'gemini-test', decisions: 'jev-test', backchannels: true, speculation: false, cloud: true,
-    experiment: 'A', decision_schema: 'independent', asr_queue_ms: 400 });
+    experiment: 'A', decision_schema: 'independent', asr_queue_ms: 400, duplex_profile: 'A', naturalness: 'natural' });
   assert.ok(!JSON.stringify(report).includes('secret-test-key'));
   const local = new Duplex({ ...settings }, { update() {} });
   assert.deepEqual(local.metrics.report().session, { mode: 'D', llm: null, decisions: null, backchannels: false, speculation: true, cloud: false,
-    experiment: 'Локальна', decision_schema: 'independent', asr_queue_ms: 400 });
+    experiment: 'Локальна', decision_schema: 'independent', asr_queue_ms: 400, duplex_profile: 'A', naturalness: 'natural' });
 });
 
 test('Decisions validates distributions and does not substitute confidence', () => {

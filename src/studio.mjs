@@ -1,5 +1,6 @@
 import { cleanCue, loadSpeech, voiceOptions, wav } from './audio.mjs';
 import { download } from './metrics.mjs';
+import { REACTIONS } from './reactions.mjs';
 
 const $ = id => document.getElementById(id);
 const origin = new URL('../audio/', import.meta.url);
@@ -12,12 +13,17 @@ export function studio() {
   const blobs = new Map();
   const presets = new Map();
   const suppressed = new Set();
+  const cursor = new Map();
   const cache = Promise.resolve(globalThis.caches?.open('tinyduplex-cues-v1')).catch(() => null);
   const status = text => { $('cue-status').textContent = text; };
   const selection = () => ({ language: $('cue-language').value, voice: $('cue-voice').value, category: $('cue-category').value });
   const metadata = ({ buffer, ...entry }) => entry;
   const voices = [...$('voice').options].map(option => new Option(option.text, option.value));
   $('cue-voice').replaceChildren(...voices);
+  const categorySelect = $('cue-category');
+  for (const [category, reaction] of Object.entries(REACTIONS)) {
+    if (![...categorySelect.options].some(option => option.value === category)) categorySelect.add(new Option(reaction.label, category));
+  }
 
   async function getBlob(entry) {
     if (blobs.has(entry.id)) return blobs.get(entry.id);
@@ -82,18 +88,19 @@ export function studio() {
   }
 
   async function add(blob, text, duration_ms, settings) {
-    if (entries.length >= 150) throw new Error('Бібліотека вміщує до 150 реакцій');
+    if (entries.filter(entry => !entry.file).length >= 150) throw new Error('Бібліотека вміщує до 150 власних реакцій');
     const id = `cue_${crypto.randomUUID()}`;
     const store = await cache;
     if (store) await store.put(path(id), new Response(blob, { headers: { 'Content-Type': 'audio/wav' } }));
     else blobs.set(id, blob);
-    entries.push({ id, text, duration_ms, approved: false, ...settings });
+    entries.push({ id, text, duration_ms, approved: false, allowsOverlap: REACTIONS[settings.category]?.overlap === true && duration_ms <= 650, ...settings });
     await persist();
     render();
   }
 
   const initialized = Promise.all([
-    fetch(new URL('manifest.json', origin)).then(response => response.ok ? response.json() : []),
+    Promise.all(['manifest.json', 'duplex/manifest.json'].map(file => fetch(new URL(file, origin))
+      .then(response => response.ok ? response.json() : []).catch(() => []))).then(groups => groups.flat()),
     cache.then(store => store?.match(catalog)).then(response => response?.json()).catch(() => null),
   ]).then(([bundled, local]) => {
     for (const entry of bundled) presets.set(entry.id, entry);
@@ -105,6 +112,10 @@ export function studio() {
   }).catch(error => status(error.message));
 
   $('cue-language').onchange = $('cue-voice').onchange = () => { status(''); render(); };
+  categorySelect.onchange = () => {
+    const reaction = REACTIONS[categorySelect.value];
+    if (reaction && $('cue-language').value === 'uk') $('cue-text').value = reaction.text;
+  };
   $('cue-export').onclick = () => download('tinyduplex-cues.json', JSON.stringify(entries.map(metadata), null, 2), 'application/json');
   $('cue-generate').onclick = async () => {
     const controls = $('studio-fields');
@@ -155,13 +166,20 @@ export function studio() {
     stopPreview,
     async prepare(context, settings) {
       await initialized;
+      cursor.clear();
       ready = (await Promise.all(entries.filter(entry => entry.approved && entry.language === settings.language &&
-        entry.voice === settings.voice).slice(0, 20).map(async entry => {
+        entry.voice === settings.voice).slice(0, 40).map(async entry => {
         try { return { ...entry, buffer: await context.decodeAudioData(await (await getBlob(entry)).arrayBuffer()) }; }
         catch { return null; }
       }))).filter(Boolean);
     },
-    get(category) { return ready.find(entry => entry.category === category); },
+    get(category) {
+      const matching = ready.filter(entry => entry.category === category);
+      if (!matching.length) return null;
+      const index = cursor.get(category) ?? 0;
+      cursor.set(category, index + 1);
+      return matching[index % matching.length];
+    },
     release() { ready = []; },
   };
 }

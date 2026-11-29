@@ -1,3 +1,5 @@
+import { REACTIONS } from './reactions.mjs';
+
 export const ACTIONS = {
   hold: 'Keep listening silently. The user may continue, think, or need space.',
   neutral_mhm: 'A short neutral listening sound without implying agreement.',
@@ -38,6 +40,18 @@ export const REUSE_QUESTIONS = {
 };
 export const OVERLAP_QUESTIONS = {
   interruption_type: { type: 'choice', instructions: `Classify this overlap. Use available duration, text and context. ${instruction}`, criteria: INTERRUPTIONS },
+};
+
+export const DUPLEX_TURN_QUESTIONS = { ...TURN_QUESTIONS,
+  backchannel_type: { type: 'choice', instructions: `Choose a voice reaction only as a category. ${instruction}`,
+    criteria: Object.fromEntries(Object.entries(REACTIONS).map(([name, reaction]) => [name, reaction.criterion])) },
+  take_turn: noul('Does the speaker expect a substantive answer now? Judge independently of grammatical completion.'),
+  backchannel_upcoming: noul('Will a brief neutral listening sound fit at the next clause boundary while the user keeps the floor?'),
+};
+export const DUPLEX_PREDICTION_QUESTIONS = { ...DUPLEX_TURN_QUESTIONS, speculation_ready: PREDICTION_QUESTIONS.speculation_ready };
+export const DUPLEX_OVERLAP_QUESTIONS = { ...OVERLAP_QUESTIONS,
+  user_backchannel: noul('Is the user only acknowledging the assistant without expecting the floor?'),
+  interruption_intent: noul('Is the user asking the assistant to stop, or taking the floor to add a correction or question?'),
 };
 
 export const PACES = {
@@ -113,7 +127,7 @@ export function fuse(state, answer, settings, { fallback = false, mode = 'B', ca
   let reactionBlock;
   if (answer) {
     const probability = answer.next_action?.probabilities;
-    if ((!probability || probability.take_turn >= 0.48) && answer.turn_complete.noul >= pace.complete &&
+    if ((!probability || probability.take_turn >= 0.48) && (answer.take_turn?.noul ?? 1) >= .55 && answer.turn_complete.noul >= pace.complete &&
         (eou >= settings.eou || pause >= pace.localPause)) return result('take_turn', 'Decisions і локальна пауза', 'TURN_ALLOWED');
     const { category, score, recommended } = reactionCandidate(answer);
     if (!canCue) reactionBlock = cueBlock;
@@ -137,11 +151,14 @@ export function fuse(state, answer, settings, { fallback = false, mode = 'B', ca
   return result('hold', 'Недостатньо сигналів для відповіді', reactionBlock);
 }
 
-export function overlapType(text, duration, spoken) {
+export const explicitStop = text => /^(?:(?:ні|no|угу|ага) )?(стоп|зупинись|зупинися|зачекай|припини|постой|подожди|stop|wait|hold on)( |$)/u.test(normalized(text));
+
+export function overlapType(text, duration, spoken, echoEvidence) {
   const clean = normalized(text);
-  if (/^(стоп|зупинись|зупинися|зачекай|припини|постой|подожди|stop|wait|hold on)( |$)/u.test(clean)) return 'interruption';
+  if (explicitStop(clean)) return 'interruption';
   if (/^(угу|ага|м+|м м|гм|так|yeah|mhm|uh huh|mm hm|да)$/u.test(clean) && duration < 900) return 'acknowledgment';
-  if (clean.length >= 8 && normalized(spoken).includes(clean)) return 'noise_or_echo';
+  if (clean.length >= 8 && normalized(spoken).includes(clean) && (echoEvidence === undefined || echoEvidence)) return 'noise_or_echo';
+  if (echoEvidence) return 'uncertain';
   if (clean.split(' ').filter(Boolean).length >= 3 || (clean && duration >= 750)) return 'interruption';
   return 'uncertain';
 }

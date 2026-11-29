@@ -101,6 +101,7 @@ export interface SynthesisResult {
     steps: DenoisingSteps;
     first: boolean;
     synthesisMs: number;
+    synthesisStartEpochMs: number;
     rtf: number;
     linearMemoryBytes: number;
     requestMs: number;

@@ -1,5 +1,8 @@
-import { loadSpeech, Output, prefetchedChunks, shortOpening, voiceOptions } from './audio.mjs';
-import { fuse, LEGACY_TURN_QUESTIONS, normalized, overlapType, OVERLAP_QUESTIONS, PACES, PREDICTION_QUESTIONS,
+import { labeledPhrases, loadSpeech, Output, prefetchedChunks, shortOpening, voiceOptions } from './audio.mjs';
+import { BackchannelController } from './backchannels.mjs';
+import { InterruptionController } from './interruption.mjs';
+import { DUPLEX_OVERLAP_QUESTIONS, DUPLEX_PREDICTION_QUESTIONS, DUPLEX_TURN_QUESTIONS,
+  fuse, LEGACY_TURN_QUESTIONS, normalized, overlapType, OVERLAP_QUESTIONS, PACES, PREDICTION_QUESTIONS,
   reactionCandidate, REUSE_QUESTIONS, Transcript, TURN_QUESTIONS } from './conversation.mjs';
 import { Metrics } from './metrics.mjs';
 import { decide, streamReply } from './openrouter.mjs';
@@ -10,6 +13,7 @@ const localReply = {
 };
 export const ASR_QUEUE_MS = [400, 800, 1600];
 export const ASR_FRAME_MS = 40;
+export const DUPLEX_PROFILES = { A: 'A', B: 'A', C: 'A', D: 'C', E: 'D', F: 'E' };
 const criticalTokens = text => normalized(text).match(/\b\d+\b|(?<!\p{L})(?:не|ні|без|ніколи|not|no|never)(?!\p{L})/gu)?.join(' ') ?? '';
 
 export class Duplex {
@@ -21,8 +25,16 @@ export class Duplex {
     this.signal = new AbortController();
     this.metrics = new Metrics();
     const cloud = !!settings.key;
-    this.experiment = cloud && settings.mode === 'D' && ['B', 'C', 'D', 'E'].includes(settings.experiment) ? settings.experiment : 'A';
-    this.turnQuestions = settings.decisionSchema === 'legacy' ? LEGACY_TURN_QUESTIONS : TURN_QUESTIONS;
+    this.profile = Object.hasOwn(DUPLEX_PROFILES, settings.duplexProfile) ? settings.duplexProfile : 'A';
+    this.extended = this.profile !== 'A';
+    this.echoEnabled = ['C', 'D', 'E', 'F'].includes(this.profile);
+    if (this.echoEnabled) this.interruption = new InterruptionController();
+    if (this.extended) this.backchannels = new BackchannelController(this.metrics, settings);
+    const experiment = this.extended ? DUPLEX_PROFILES[this.profile] : settings.experiment;
+    this.experiment = cloud && settings.mode === 'D' && ['B', 'C', 'D', 'E'].includes(experiment) ? experiment : 'A';
+    this.turnQuestions = this.extended ? DUPLEX_TURN_QUESTIONS : settings.decisionSchema === 'legacy' ? LEGACY_TURN_QUESTIONS : TURN_QUESTIONS;
+    this.predictQuestions = this.extended ? DUPLEX_PREDICTION_QUESTIONS : PREDICTION_QUESTIONS;
+    this.overlapQuestions = this.echoEnabled ? DUPLEX_OVERLAP_QUESTIONS : OVERLAP_QUESTIONS;
     this.metrics.session = Object.freeze({
       mode: settings.mode,
       llm: cloud ? settings.llm : null,
@@ -31,13 +43,16 @@ export class Duplex {
       speculation: cloud ? this.experiment !== 'A' : settings.pace === 'responsive' && settings.mode !== 'A',
       cloud,
       experiment: cloud ? this.experiment : 'Локальна',
-      decision_schema: this.turnQuestions === TURN_QUESTIONS ? 'independent' : 'legacy',
+      decision_schema: this.turnQuestions === LEGACY_TURN_QUESTIONS ? 'legacy' : 'independent',
+      duplex_profile: this.profile, naturalness: settings.naturalness ?? 'natural',
+      ...(this.backchannels && { backchannel_policy: Object.freeze({ ...this.backchannels.policy }) }),
       asr_queue_ms: ASR_QUEUE_MS.includes(settings.asrQueueMs) ? settings.asrQueueMs : ASR_QUEUE_MS[0],
     });
     this.transcript = new Transcript();
     this.history = [];
     this.epoch = 1;
     this.pendingFrames = 0;
+    this.asrBacklog = [];
     this.sequence = 0;
     this.decisionAt = -Infinity;
     this.outputState = 'silent';
@@ -53,7 +68,23 @@ export class Duplex {
   get semantic() { return !!this.settings.key && ['C', 'D'].includes(this.settings.mode); }
   get active() { return !this.signal.signal.aborted; }
 
-  async start({ replayContext } = {}) {
+  duplexState() {
+    return {
+      input: { capturing: !!this.ready && !this.muted, userSpeaking: !!this.speaking,
+        asrActive: !!this.ready && !this.muted, echoSuspected: this.isEchoDominant(this.context?.currentTime) },
+      output: { assistantSpeaking: !!this.reply?.approved && !!this.reply.started, backchannelPlaying: !!this.cueAbort,
+        ducked: this.outputState === 'ducked' },
+      conversation: { userTurnActive: !!this.utteranceStart, assistantTurnActive: !!this.reply?.approved, interruptionCandidate: !!this.overlap },
+      generation: { llmActive: !!this.reply && !this.reply.done, ttsActive: !!this.reply?.ttsStreamOpen,
+        speculative: !!this.reply?.speculative && !this.reply.approved },
+    };
+  }
+
+  isEchoDominant(at) {
+    return (this.echoWindows?.filter(window => window.at <= at + .03 && window.at >= at - .25 && window.score >= .88).length ?? 0) >= 2;
+  }
+
+  async start({ replayContext, prepareCues } = {}) {
     const signal = this.signal.signal;
     if (!replayContext && (!navigator.mediaDevices?.getUserMedia || !contextClass())) throw new Error('Потрібні HTTPS або localhost та доступ до мікрофона');
     const Context = contextClass();
@@ -88,14 +119,26 @@ export class Duplex {
       this.metrics.peak('tts_wasm_bytes', model.linearMemoryBytes);
     });
     await Promise.all([mic, asr, tts, this.context.resume(),
-      this.context.audioWorklet.addModule(new URL('../workers/microphone.worklet.mjs', import.meta.url))]);
+      this.context.audioWorklet.addModule(new URL('../workers/microphone.worklet.mjs', import.meta.url)),
+      prepareCues?.(this.context)]);
     signal.throwIfAborted();
     this.capture = new AudioWorkletNode(this.context, 'duplex-microphone', {
-      channelCount: 1, channelCountMode: 'explicit', outputChannelCount: [1], processorOptions: { threshold: this.settings.vad },
+      numberOfInputs: this.echoEnabled ? 2 : 1, channelCount: 1, channelCountMode: 'explicit', outputChannelCount: [1],
+      processorOptions: { threshold: this.settings.vad, echoGuard: this.echoEnabled },
     });
-    this.gate = new AudioWorkletNode(this.context, 'duplex-output', { numberOfInputs: 2, outputChannelCount: [1] });
+    this.gate = new AudioWorkletNode(this.context, 'duplex-output', { numberOfInputs: this.extended ? 3 : 2, outputChannelCount: [1] });
     this.gate.port.postMessage(this.settings.mode !== 'A');
-    this.output = new Output(this.context, this.gate);
+    const mix = this.context.createGain();
+    mix.connect(this.gate);
+    if (this.echoEnabled) mix.connect(this.capture, 0, 1);
+    this.mix = mix;
+    this.output = new Output(this.context, mix);
+    if (this.extended) {
+      this.cueMix = this.context.createGain();
+      this.cueMix.connect(this.gate, 0, 2);
+      if (this.echoEnabled) this.cueMix.connect(this.capture, 0, 1);
+      this.cueOutput = new Output(this.context, this.cueMix);
+    }
     this.capture.connect(this.gate, 0, 1);
     if (replayContext) {
       this.silentOutput = this.context.createGain();
@@ -113,7 +156,7 @@ export class Duplex {
     this.capture.port.onmessage = ({ data }) => this.captureEvent(data);
     this.latestAction = this.replay ? 'Відтворення запису готове' : 'Мікрофон активний';
     this.metrics.event(this.replay ? 'replay' : 'microphone', 'ready');
-    this.tickTimer = setInterval(() => { this.tick(); this.update(); }, 75);
+    this.tickTimer = setInterval(() => { this.tick(); this.update(); }, this.extended ? 35 : 75);
     this.update();
   }
 
@@ -123,25 +166,67 @@ export class Duplex {
     if (!this.active) return;
     if (data.type === 'pcm') this.capture.port.postMessage('credit');
     if (this.muted) return;
-    if (data.type === 'level') this.level = data.rms;
+    if (data.type === 'level') { this.level = data.rms; this.troughMs = data.quiet_ms; }
+    if (data.type === 'echo') {
+      this.echoEvidence = data;
+      this.echoWindows ??= [];
+      this.echoWindows.push(data);
+      if (this.echoWindows.length > 25) this.echoWindows.shift();
+      if (data.score >= .88) this.metrics.count('echo_candidate_windows');
+    }
     if (data.type === 'vad') this.vad(data);
     if (data.type !== 'pcm') return;
     if (data.dropped) {
       this.metrics.count('capture_dropped_frames', data.dropped);
       this.metrics.count('capture_dropped_vad_speech', data.droppedSpeech ?? 0);
+      this.metrics.count('capture_lost_audio_ms', data.dropped * ASR_FRAME_MS);
     }
     this.metrics.record('capture_worklet_to_main_ms', (this.context.currentTime - data.at) * 1000);
     this.metrics.count('asr_input_frames');
-    if (this.pendingFrames * ASR_FRAME_MS >= this.metrics.session.asr_queue_ms) {
-      this.metrics.count('asr_dropped_frames');
-      this.metrics.count(data.speech ? 'asr_dropped_vad_speech' : 'asr_dropped_vad_quiet');
-      if (this.reply?.ttsStreamOpen) this.metrics.count('asr_dropped_while_tts_stream_open');
-      return;
+    if (Number.isFinite(data.sequence)) {
+      if (this.captureSequence !== undefined && data.sequence > this.captureSequence + 1) {
+        this.metrics.peak('capture_largest_gap_ms', (data.sequence - this.captureSequence - 1) * ASR_FRAME_MS);
+      }
+      this.captureSequence = data.sequence;
     }
+    const slots = this.pendingFrames + this.asrBacklog.length;
+    if (slots * ASR_FRAME_MS >= this.metrics.session.asr_queue_ms) {
+      const spare = this.echoEnabled && data.speech ? this.asrBacklog.findIndex(frame => !frame.speech) : -1;
+      if (spare < 0) { this.dropFrame(data); return; }
+      this.dropFrame(this.asrBacklog.splice(spare, 1)[0]);
+    }
+    data.queuedAt = performance.timeOrigin + performance.now();
+    if (this.echoEnabled) {
+      this.asrBacklog.push(data);
+      this.metrics.peak('asr_queue_audio_ms', (this.pendingFrames + this.asrBacklog.length) * ASR_FRAME_MS);
+      this.flushASR();
+    } else this.sendFrame(data);
+  }
+
+  dropFrame(data) {
+    this.metrics.count('asr_dropped_frames');
+    this.metrics.count('asr_lost_audio_ms', ASR_FRAME_MS);
+    this.metrics.count(data.speech ? 'asr_dropped_vad_speech' : 'asr_dropped_vad_quiet');
+    if (data.speech) this.metrics.count('asr_lost_speech_ms', ASR_FRAME_MS);
+    if (this.reply?.ttsStreamOpen) this.metrics.count('asr_dropped_while_tts_stream_open');
+  }
+
+  flushASR() {
+    if (!this.active || this.muted) return;
+    while (this.pendingFrames < 2 && this.asrBacklog.length) this.sendFrame(this.asrBacklog.shift());
+  }
+
+  sendFrame(data) {
     this.pendingFrames++;
     this.metrics.peak('asr_queue_audio_ms', this.pendingFrames * ASR_FRAME_MS);
-    this.worker.postMessage({ type: 'pcm', pcm: data.pcm, at: data.at, epoch: this.epoch,
-      sentAt: performance.timeOrigin + performance.now() }, [data.pcm.buffer]);
+    if (Number.isFinite(data.sequence)) {
+      if (this.asrSequence !== undefined && data.sequence > this.asrSequence + 1) {
+        this.metrics.peak('asr_largest_input_gap_ms', (data.sequence - this.asrSequence - 1) * ASR_FRAME_MS);
+      }
+      this.asrSequence = data.sequence;
+    }
+    this.worker.postMessage({ type: 'pcm', pcm: data.pcm, at: data.at, sequence: data.sequence, epoch: this.epoch,
+      sentAt: data.queuedAt }, [data.pcm.buffer]);
   }
 
   vad({ active, at, edge }) {
@@ -163,17 +248,19 @@ export class Duplex {
       this.closeReaction('SPEECH_RESUMED');
       this.lastDecision = null;
       if (this.settings.mode !== 'A') {
-        if (this.outputState === 'backchannel') this.stopCue('SPEECH_RESUMED');
+        if (this.outputState === 'backchannel' && !this.activeCueOverlap) this.stopCue('SPEECH_RESUMED');
         if (this.reply && !this.reply.approved && this.experiment !== 'E') this.cancelReply('Користувач продовжив говорити', 'SPEECH_RESUMED');
         if (this.reply?.approved) {
           if (!this.reply.started) this.cancelReply('Нова репліка перед відтворенням');
           else if (!this.overlap) {
             this.overlap = { startedAt: now };
-            this.output.pause();
+            if (!this.echoEnabled) this.output.pause();
             this.outputState = 'ducked';
             this.metrics.record('barge_in_main_estimate_ms', now - estimate);
             this.metrics.event('playback', 'duck');
           }
+        } else if (this.echoEnabled && now - (this.lastOutputAt ?? -Infinity) < 260 && !this.overlap) {
+          this.overlap = { startedAt: now, tail: true };
         }
       }
     } else {
@@ -188,7 +275,7 @@ export class Duplex {
 
   asr(data) {
     if (Number.isFinite(data.ms)) this.pendingFrames = Math.max(0, this.pendingFrames - 1);
-    if (data.epoch !== this.epoch || this.muted || !this.active) return;
+    if (data.epoch !== this.epoch || this.muted || !this.active) { this.flushASR(); return; }
     this.metrics.peak('asr_wasm_bytes', data.bytes);
     this.metrics.record('asr_rtf', data.ms / ASR_FRAME_MS);
     this.metrics.record('asr_worker_queue_ms', data.queueMs);
@@ -222,7 +309,12 @@ export class Duplex {
       }
       if (event.type === 'language') this.recognizedLanguage = event.lang;
     }
-    if (this.overlap) this.classify();
+    if (this.overlap) {
+      const state = this.state();
+      if (this.echoEnabled && changed) state.echo_dominated ||= this.isEchoDominant(data.at);
+      this.classify(state);
+    }
+    this.flushASR();
     if (changed || data.events.length) this.update();
   }
 
@@ -231,11 +323,15 @@ export class Duplex {
     return { language: this.recognizedLanguage ?? this.settings.language, user_turn_id: this.transcript.turn,
       transcript_revision: this.transcript.revision, current_utterance: this.transcript.text.slice(-1800),
       speech_active: !!this.speaking, pause_ms: pause === null ? null : Math.round(pause),
+      ...(this.extended && { local_trough_ms: this.troughMs ?? 0 }),
       speech_duration_ms: this.utteranceStart === null ? null : Math.round((this.pauseAt ?? now) - this.utteranceStart),
       eou_probability: this.eou?.p ?? null, eou_age_ms: this.eou ? Math.round(now - this.eou.at) : null,
       transcript_stable_ms: this.transcript.changedAt ? Math.round(now - this.transcript.changedAt) : null,
       assistant_speaking: ['speaking', 'backchannel', 'ducked'].includes(this.outputState),
       assistant_last_spoken_text: this.lastSpoken.slice(-380),
+      ...(this.echoEnabled && { echo_reference_score: this.echoEvidence?.score ?? null,
+        echo_dominated: this.duplexState().input.echoSuspected,
+        assistant_current_scheduled_text: this.reply?.scheduledText?.slice(-380) ?? '' }),
       last_backchannel: this.cues.at(-1)?.category ?? null,
       last_backchannel_ms_ago: this.cues.length ? Math.round(now - this.cues.at(-1).time) : null,
       recent_context: this.history.slice(-4).map(({ role, content }) => ({ role, content: content.slice(-280) })),
@@ -246,20 +342,20 @@ export class Duplex {
     if (!this.active || this.muted) return;
     const now = performance.now(), state = this.state(now), pace = PACES[this.settings.pace];
     if (this.overlap) { this.classify(state); return; }
-    if (this.reply?.approved || this.cueAbort || !state.current_utterance) return;
+    if (this.reply?.approved || (this.cueAbort && !this.extended) || !state.current_utterance) return;
     if (this.reply?.speculative && this.reply.match !== normalized(this.transcript.text) && this.canVerifySpeculation(this.reply) &&
         state.transcript_stable_ms >= (state.speech_active ? 450 : 200) && (state.speech_active || state.pause_ms >= 200)) {
       void this.verifySpeculation(this.reply);
     }
-    const predictive = ['C', 'D', 'E'].includes(this.experiment) && this.turnQuestions === TURN_QUESTIONS;
+    const predictive = ['C', 'D', 'E'].includes(this.experiment) && this.turnQuestions !== LEGACY_TURN_QUESTIONS;
     if (this.semantic && !this.decisionAbort && now - this.decisionAt >= pace.interval &&
         (!state.speech_active && state.pause_ms >= pace.minPause || state.speech_active && state.transcript_stable_ms >= 150 &&
-          state.speech_duration_ms >= (predictive ? 1800 : 3500)) &&
+          state.speech_duration_ms >= (predictive || this.extended ? 1800 : 3500)) &&
         this.checkedRevision !== state.transcript_revision) {
       this.checkedRevision = state.transcript_revision;
       const early = predictive && state.speech_active && this.speculatedTurn !== state.user_turn_id;
       if (this.experiment !== 'A' && !state.speech_active && state.transcript_stable_ms >= 120) this.startSpeculation('parallel_decision');
-      void this.request(state, early ? PREDICTION_QUESTIONS : this.turnQuestions);
+      void this.request(state, early ? this.predictQuestions : this.turnQuestions);
     }
     const fast = this.settings.pace === 'responsive' && this.settings.mode !== 'A';
     const enoughEvidence = state.eou_probability >= this.settings.eou ||
@@ -278,25 +374,40 @@ export class Duplex {
     else if (this.cues.length >= 2) cueBlock = 'REACTION_LIMIT';
     else if (now - (this.cues.at(-1)?.time ?? -Infinity) < this.settings.cooldown) cueBlock = 'COOLDOWN';
     const mode = !this.semantic && this.settings.mode !== 'A' ? 'B' : this.settings.mode;
-    const result = fuse(state, recent, this.settings, { mode, canCue: !cueBlock, cueBlock, fallback: this.decisionFailed });
+    const turnState = this.extended && this.cueAbort ? { ...state, assistant_speaking: false } : state;
+    const result = fuse(turnState, recent, this.settings, { mode, canCue: !cueBlock && !this.backchannels, cueBlock, fallback: this.decisionFailed });
     const trace = recent && this.lastDecision.trace;
-    if (trace?.recommended && result.reactionBlock && !trace.closed && !trace.permitted) {
+    if (!this.backchannels && trace?.recommended && result.reactionBlock && !trace.closed && !trace.permitted) {
       // Once the pause expires, keep the earlier gate that prevented playback.
       if (result.reactionBlock !== 'PAUSE_EXPIRED' || !trace.block) trace.block = result.reactionBlock;
       this.metrics.step(trace, 'blocked', result.reactionBlock, now);
     }
-    if (result.action === 'take_turn') this.commit(result.reason);
+    if (result.action === 'take_turn') {
+      const intro = this.profile === 'F' && !this.reply?.firstChunkAt ? this.chooseCue(state, now, true) : null;
+      if (this.extended && this.cueAbort) this.stopCue('TURN_ALLOWED');
+      this.commit(result.reason);
+      if (intro) void this.playCue({ action: intro.category, reason: 'Коротка реакція перед відповіддю' }, now, intro.trace, intro.clip, true);
+    }
     else if (result.action !== 'hold') void this.playCue(result, now, trace);
-    else if (state.pause_ms >= pace.minPause) this.latestAction = result.reason;
+    else {
+      const cue = this.chooseCue(state, now);
+      if (cue) void this.playCue({ action: cue.category, reason: 'Коротка реакція в паузі' }, now, cue.trace, cue.clip);
+      else if (state.pause_ms >= pace.minPause) this.latestAction = result.reason;
+    }
+  }
+
+  chooseCue(state, now, preface = false) {
+    if (!this.backchannels || this.settings.mode !== 'D' || !(this.settings.cooldown > 0)) return null;
+    return this.backchannels.select(state, now, state.assistant_speaking, category => this.cue(category, this.settings), { preface });
   }
 
   async request(state, questions) {
     const controller = new AbortController();
     this.decisionAbort = controller;
-    this.predictingTurn = questions === PREDICTION_QUESTIONS;
+    this.predictingTurn = questions === this.predictQuestions || this.extended && questions === this.turnQuestions && state.speech_active;
     const requestId = ++this.sequence;
     this.decisionAt = performance.now();
-    const isTurnDecision = questions !== OVERLAP_QUESTIONS;
+    const isTurnDecision = questions !== this.overlapQuestions;
     const trace = isTurnDecision ? this.metrics.trace('backchannels', {
       id: requestId, turn: state.user_turn_id, revision: state.transcript_revision,
     }) : null;
@@ -322,19 +433,28 @@ export class Duplex {
       this.decisionFailed = false;
       if (isTurnDecision) {
         this.inputTiming.decision_received = receivedAt;
-        Object.assign(trace, reactionCandidate(result.answers));
-        this.metrics.step(trace, trace.recommended ? 'recommended' : 'not_recommended',
-          trace.recommended ? null : 'MODEL_NO_RECOMMENDATION');
+        if (this.backchannels) this.backchannels.offer(state, result.answers, trace, receivedAt);
+        else {
+          Object.assign(trace, reactionCandidate(result.answers));
+          this.metrics.step(trace, trace.recommended ? 'recommended' : 'not_recommended',
+            trace.recommended ? null : 'MODEL_NO_RECOMMENDATION');
+        }
       }
       this.closeReaction('DECISION_REPLACED');
       this.lastDecision = { ...result, requestId, at: receivedAt, trace };
       this.metrics.event('decisions', result.answers.next_action?.choice ?? result.answers.interruption_type?.choice ?? 'turn signals');
-      if (questions === PREDICTION_QUESTIONS && result.answers.speculation_ready.noul >= 0.78) {
-        this.startSpeculation('jev_prediction', this.experiment === 'E' && result.answers.speculation_ready.noul >= 0.90);
+      const readiness = result.answers.speculation_ready?.noul;
+      const pressured = (this.pendingFrames + this.asrBacklog.length) * ASR_FRAME_MS > this.metrics.session.asr_queue_ms * .45;
+      if (questions === this.predictQuestions && readiness >= (this.profile === 'F' && pressured ? .88 : .78)) {
+        this.startSpeculation('jev_prediction', this.experiment === 'E' && readiness >= .90 &&
+          (this.profile !== 'F' || (!pressured && state.transcript_stable_ms >= 220)));
       }
-      if (questions === OVERLAP_QUESTIONS && this.overlap) {
+      if (questions === this.overlapQuestions && this.overlap) {
         const answer = result.answers.interruption_type;
-        if (answer.probabilities[answer.choice] >= 0.65 && answer.choice !== 'uncertain') this.resolveOverlap(answer.choice);
+        const candidate = this.interruption ? this.interruption.semantic(result.answers, { ...state,
+          echo_dominated: state.echo_dominated || this.overlap.echo }) :
+          answer.probabilities[answer.choice] >= .65 && answer.choice !== 'uncertain' ? answer.choice : null;
+        if (candidate) this.resolveOverlap(candidate);
       }
     } catch (error) {
       if (controller.signal.aborted) {
@@ -360,6 +480,7 @@ export class Duplex {
   dropDecision(reason = 'STALE_DECISION') { this.decisionAbort?.abort(reason); }
 
   closeReaction(reason) {
+    if (this.backchannels) return;
     const trace = this.lastDecision?.trace;
     if (!trace?.recommended || trace.closed || trace.permitted) return;
     trace.closed = true;
@@ -405,39 +526,56 @@ export class Duplex {
     const overlap = this.overlap;
     if (!overlap) return;
     const duration = state.speech_duration_ms ?? 0;
-    const type = overlapType(state.current_utterance, duration, this.reply?.text ?? this.lastSpoken);
-    if (type === 'interruption' || (!state.speech_active && type !== 'uncertain')) { this.resolveOverlap(type); return; }
-    if (!state.speech_active && duration < 300 && !state.current_utterance && state.pause_ms >= 500) {
-      this.resolveOverlap('noise_or_echo'); return;
-    }
+    const spoken = this.reply?.scheduledText ?? this.reply?.text ?? this.lastSpoken;
     const now = performance.now();
-    if (!state.speech_active && state.pause_ms >= 330 && this.semantic && !this.decisionAbort && !overlap.requested &&
-        now - this.decisionAt >= 600 && state.current_utterance) {
-      overlap.requested = true;
-      void this.request(state, OVERLAP_QUESTIONS);
+    if (this.interruption) {
+      const candidate = this.interruption.local(state, overlap, spoken, now - overlap.startedAt);
+      if (candidate) { this.resolveOverlap(candidate); return; }
+    } else {
+      const type = overlapType(state.current_utterance, duration, spoken);
+      if (type === 'interruption' || (!state.speech_active && type !== 'uncertain')) { this.resolveOverlap(type); return; }
+      if (!state.speech_active && duration < 300 && !state.current_utterance && state.pause_ms >= 500) {
+        this.resolveOverlap('noise_or_echo'); return;
+      }
     }
-    if (now - overlap.startedAt >= (overlap.requested ? 1750 : 1200) || state.speech_active && duration >= 1100) {
-      this.resolveOverlap(state.speech_active || state.current_utterance ? 'interruption' : 'noise_or_echo');
+    if (!state.speech_active && state.pause_ms >= 330 && this.semantic && !this.decisionAbort && !overlap.requested &&
+        now - this.decisionAt >= 600 && state.current_utterance && !state.echo_dominated) {
+      overlap.requested = true;
+      void this.request(state, this.overlapQuestions);
+    }
+    if (!this.interruption && (now - overlap.startedAt >= (overlap.requested ? 1750 : 1200) || state.speech_active && duration >= 1100)) {
+      this.resolveOverlap(!state.speech_active && !state.current_utterance ? 'noise_or_echo' : 'interruption');
     }
   }
 
   resolveOverlap(type) {
-    this.metrics.record('barge_in_confirmation_ms', performance.now() - this.overlap?.startedAt);
+    const confirmation = performance.now() - this.overlap?.startedAt;
+    this.metrics.record('barge_in_confirmation_ms', confirmation);
+    this.metrics.record(`overlap_${type}_confirmation_ms`, confirmation);
+    const tail = this.overlap?.tail;
     this.overlap = null;
     this.metrics.count(`overlap_${type}`);
+    if (type === 'acknowledgment') this.metrics.count('acknowledgments_continued');
+    if (type === 'echo') this.metrics.count('echo_recovered');
     this.latestAction = type === 'interruption' ? 'Користувач перебив відповідь' : 'Продовжуємо відтворення';
     this.metrics.event('interruption', type);
     if (type === 'interruption') this.cancelReply(this.latestAction);
     else {
       this.resetInput();
-      this.output.resume();
-      this.outputState = 'speaking';
+      if (this.reply?.approved) this.output.resume();
+      this.outputState = this.reply?.approved ? 'speaking' : 'silent';
     }
+    if (tail && type === 'interruption') this.outputState = 'silent';
   }
 
   resetInput(reason = 'TURN_RESET') {
     this.dropDecision(reason);
     this.closeReaction(reason);
+    this.backchannels?.reject(reason);
+    if (this.asrBacklog.length) {
+      this.metrics.count('asr_reset_pending_speech_ms', this.asrBacklog.filter(frame => frame.speech).length * ASR_FRAME_MS);
+      this.asrBacklog.length = 0;
+    }
     this.transcript.next();
     this.worker?.postMessage({ type: 'reset', epoch: ++this.epoch });
     this.eou = this.pauseAt = this.utteranceStart = this.checkedRevision = this.lastDecision = null;
@@ -537,7 +675,18 @@ export class Duplex {
   synthesis(reply) {
     const input = this.deltas(reply);
     const deltas = this.settings.pace === 'responsive' ? shortOpening(input) : input;
-    const chunks = this.tts.synthesizeStream(deltas, {
+    const chunks = this.extended ? labeledPhrases(this.tts, deltas, this.settings, reply.abort.signal, (chunk, ready, received) => {
+      reply.synthesizedText = [reply.synthesizedText, chunk.text].filter(Boolean).join(' ');
+      const started = chunk.synthesisStartEpochMs - performance.timeOrigin;
+      this.metrics.record('tts_worker_wait_ms', started - ready);
+      if (reply.cancelledAt) this.metrics.record('tts_obsolete_worker_ms', received - reply.cancelledAt);
+      if (!Number.isFinite(reply.trace.marks.first_pcm)) {
+        this.metrics.mark(reply.trace, 'phrase_ready', ready);
+        this.metrics.mark(reply.trace, 'wasm_start', started);
+        this.metrics.mark(reply.trace, 'wasm_end', started + chunk.synthesisMs);
+        this.metrics.mark(reply.trace, 'first_pcm', received);
+      }
+    }) : this.tts.synthesizeStream(deltas, {
       ...voiceOptions(this.settings), signal: reply.abort.signal,
       onFirstAudioStage: (stage, at) => this.metrics.mark(reply.trace, stage, at),
     });
@@ -572,7 +721,9 @@ export class Duplex {
         this.metrics.record('tts_rtf', chunk.rtf);
         this.metrics.peak('tts_wasm_bytes', chunk.linearMemoryBytes);
       }, onScheduled: (chunk, at) => {
+        if (chunk.text) reply.scheduledText = [reply.scheduledText, chunk.text].filter(Boolean).join(' ');
         if (!reply.started) {
+          if (this.preface) this.stopCue('TURN_ALLOWED');
           reply.started = true;
           if (this.replay) reply.trace.generated_text = reply.text;
           this.outputState = 'speaking';
@@ -585,11 +736,14 @@ export class Duplex {
           this.metrics.step(reply.specTrace, 'scheduled', null, at);
           this.metrics.event('playback', 'first schedule');
         }
+      }, onPlayed: chunk => {
+        this.lastOutputAt = performance.now();
+        if (chunk.text) reply.estimatedPlayedText = [reply.estimatedPlayedText, chunk.text].filter(Boolean).join(' ');
       } });
       if (this.reply === reply && reply.started && reply.text.trim()) {
         this.metrics.step(reply.trace, 'completed');
-        if (this.replay) reply.trace.generated_text = reply.text;
-        this.lastSpoken = reply.text.trim();
+        if (this.replay) this.recordReplayText(reply);
+        this.lastSpoken = this.extended ? reply.estimatedPlayedText ?? '' : reply.text.trim();
         this.remember('assistant', this.lastSpoken);
       }
     } catch (error) {
@@ -602,7 +756,7 @@ export class Duplex {
       if (reply.cancelledAt) this.metrics.record('tts_stream_cancel_settled_ms', performance.now() - reply.cancelledAt);
       if (this.reply === reply) {
         this.reply = null;
-        this.overlap = null;
+        if (!this.echoEnabled) this.overlap = null;
         this.outputState = 'silent';
         this.generationState = 'idle';
       }
@@ -610,8 +764,8 @@ export class Duplex {
     }
   }
 
-  async playCue(result, requestedAt, trace) {
-    const cue = this.cue(result.action, this.settings);
+  async playCue(result, requestedAt, trace, cached, preface = false) {
+    const cue = cached ?? this.cue(result.action, this.settings);
     if (!cue) {
       if (trace) trace.block = 'NO_AUDIO_CLIP';
       this.metrics.step(trace, 'blocked', 'NO_AUDIO_CLIP', requestedAt);
@@ -620,21 +774,33 @@ export class Duplex {
     }
     const controller = new AbortController();
     this.cueAbort = controller;
+    this.preface = preface;
+    this.activeCueOverlap = this.backchannels?.policy.overlap && cue.allowsOverlap === true;
+    this.gate?.port.postMessage({ cueOverlap: !!this.activeCueOverlap });
+    const allowedAt = performance.now();
     if (trace) {
       trace.permitted = true;
       trace.clip_id = cue.id;
     }
-    this.metrics.step(trace, 'permitted', null, requestedAt);
+    this.metrics.step(trace, 'permitted', null, allowedAt);
     this.outputState = 'backchannel';
     this.latestAction = result.reason;
     this.cues.push({ ...cue, time: requestedAt });
     this.metrics.event('backchannel', result.action);
     try {
-      await this.output.play([cue], { signal: controller.signal,
+      await (this.cueOutput ?? this.output).play([cue], { signal: controller.signal,
         onScheduled: (_, at) => {
-          this.metrics.record('backchannel_to_schedule_ms', at - requestedAt);
+          this.metrics.record('backchannel_to_schedule_ms', at - allowedAt);
+          if (preface && this.reply) {
+            this.metrics.mark(this.reply.trace, 'preface_scheduled', at);
+            const end = this.reply.trace.marks.speech_end;
+            this.metrics.record('pause_to_preface_ms', at - this.metrics.startedAt - end);
+          }
           this.metrics.step(trace, 'scheduled', null, at);
-        }, onPlayed: () => this.metrics.step(trace, 'played') });
+        }, onPlayed: () => {
+          this.lastOutputAt = performance.now();
+          this.metrics.step(trace, 'played');
+        } });
     } catch (error) {
       if (controller.signal.aborted || error.name === 'AbortError') {
         this.metrics.step(trace, 'interrupted', controller.signal.reason ?? 'PLAYBACK_INTERRUPTED');
@@ -651,6 +817,8 @@ export class Duplex {
   stopCue(reason = 'PLAYBACK_INTERRUPTED') {
     this.cueAbort?.abort(reason);
     this.cueAbort = null;
+    this.preface = this.activeCueOverlap = false;
+    this.gate?.port.postMessage({ cueOverlap: false });
     if (this.outputState === 'backchannel') this.outputState = 'silent';
   }
 
@@ -658,6 +826,12 @@ export class Duplex {
     const reply = this.reply;
     if (!reply) return;
     const stopped = performance.now();
+    if (reply.approved && this.replay) this.recordReplayText(reply);
+    if (reply.approved && this.extended && reply.estimatedPlayedText) {
+      this.lastSpoken = reply.estimatedPlayedText;
+      this.remember('assistant', this.lastSpoken);
+      this.metrics.count('interrupted_replies_with_played_prefix');
+    }
     if (reply.approved) this.output.stop();
     if (reply.started) this.metrics.record('playback_stop_command_ms', performance.now() - stopped);
     const discarded = reply.speculative && !reply.approved;
@@ -683,6 +857,12 @@ export class Duplex {
     if (reply.approved) this.outputState = 'interrupted';
   }
 
+  recordReplayText(reply) {
+    Object.assign(reply.trace, { generated_text: reply.text,
+      ...(this.extended && { synthesized_text: reply.synthesizedText ?? '', scheduled_text: reply.scheduledText ?? '',
+        estimated_played_text: reply.estimatedPlayedText ?? '' }) });
+  }
+
   remember(role, content) {
     this.history.push({ role, content });
     if (this.history.length > 24) this.history.splice(0, this.history.length - 24);
@@ -696,7 +876,7 @@ export class Duplex {
     for (const track of this.media.getAudioTracks()) track.enabled = !this.muted;
     this.resetInput('MICROPHONE_CHANGED');
     if (this.reply && !this.reply.approved) this.cancelReply('Мікрофон вимкнено', 'MICROPHONE_CHANGED');
-    if (this.overlap) this.resolveOverlap('noise_or_echo');
+    if (this.overlap) this.resolveOverlap(this.interruption ? 'noise' : 'noise_or_echo');
     this.update();
   }
 
@@ -717,6 +897,7 @@ export class Duplex {
       this.decisionAt = -Infinity;
       this.decisionFailed = false;
       this.cues.length = 0;
+      if (this.backchannels) this.backchannels.starts.length = 0;
     }
     this.update();
   }
@@ -729,6 +910,8 @@ export class Duplex {
     this.dropDecision('SESSION_ENDED');
     this.closeReaction('SESSION_ENDED');
     this.capture?.port.close();
+    this.mix?.disconnect();
+    this.cueMix?.disconnect();
     this.media?.getTracks().forEach(track => track.stop());
     this.worker?.terminate();
     this.tts?.dispose();

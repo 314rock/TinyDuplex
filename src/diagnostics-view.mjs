@@ -1,4 +1,5 @@
 import { AUDIO_INTERVALS } from './metrics.mjs';
+import { REACTIONS } from './reactions.mjs';
 
 const stages = {
   speech_start: 'Початок мовлення за VAD', asr_first: 'Перший текст ASR', speech_end: 'Кінець мовлення за VAD',
@@ -18,6 +19,8 @@ const events = {
   prefetch_failed: 'Помилка попереднього синтезу',
   validation_requested: 'Запитано перевірку заготовки', validation_accepted: 'Jev підтвердив заготовку',
   validation_rejected: 'Jev відхилив заготовку',
+  permission_granted: 'Семантичний дозвіл на реакцію', waiting_for_boundary: 'Чекаємо межу фрази',
+  boundary_detected: 'Межу фрази знайдено', audio_selected: 'Схвалений кліп вибрано',
 };
 
 const reasons = {
@@ -46,6 +49,7 @@ const reasons = {
 
 const labels = { neutral_mhm: 'Нейтральне «угу»', attentive_ack: 'Уважне слухання', invite_continue: 'Запрошення продовжити',
   hold: 'Слухати далі', take_turn: 'Відповісти' };
+for (const [name, reaction] of Object.entries(REACTIONS)) labels[name] = reaction.label;
 
 const text = (tag, value) => Object.assign(document.createElement(tag), { textContent: value });
 const ms = value => `${Math.round(value * 10) / 10} мс`;

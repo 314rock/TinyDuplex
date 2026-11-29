@@ -1,4 +1,4 @@
-import { TinyTTS } from '../vendor/tinytts/tinytts.mjs';
+import { IncrementalSegmenter, TinyTTS } from '../vendor/tinytts/tinytts.mjs';
 
 export async function loadSpeech(signal, onProgress) {
   const sdk = new TinyTTS();
@@ -52,6 +52,24 @@ export async function* prefetchedChunks(stream, firstChunk, signal) {
     yield first.value;
     yield* stream;
   } finally { await stream.return?.(); }
+}
+
+export async function* labeledPhrases(sdk, deltas, settings, signal, onPhrase) {
+  const segmenter = new IncrementalSegmenter({ language: settings.language });
+  async function* phrases() {
+    for await (const delta of deltas) yield* segmenter.push(delta);
+    yield* segmenter.flush();
+  }
+  const started = performance.now();
+  for await (const text of phrases()) {
+    signal.throwIfAborted();
+    const ready = performance.now();
+    const chunk = await sdk.synthesize(text, voiceOptions(settings));
+    const received = performance.now();
+    onPhrase({ ...chunk, text }, ready, received);
+    signal.throwIfAborted();
+    yield { ...chunk, text, ttfaMs: received - started };
+  }
 }
 
 // One active Web Audio source. Pausing preserves its offset without suspending capture.

@@ -78,7 +78,7 @@ self.onmessage = async ({ data }) => {
         wasmMs = performance.now() - beforePush;
         events = JSON.parse(read(pointer) || '[]');
       }
-      postMessage({ type: 'events', epoch: data.epoch, events, at: data.at,
+      postMessage({ type: 'events', epoch: data.epoch, events, at: data.at, sequence: data.sequence,
         ms: performance.now() - started, queueMs: performance.timeOrigin + started - data.sentAt,
         wasmMs, bytes: wasm.memory.buffer.byteLength });
     }

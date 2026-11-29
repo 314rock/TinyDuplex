@@ -309,6 +309,7 @@ export class Runtime {
             this.#hasAudio = true;
             return {
                 pcm, sampleRate: rate, duration, mode, steps, first, synthesisMs,
+                synthesisStartEpochMs: performance.timeOrigin + start,
                 rtf: synthesisMs / (duration * 1000), linearMemoryBytes: memory.byteLength,
             };
         } finally {

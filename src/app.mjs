@@ -3,11 +3,13 @@ import { drawDiagnostics } from './diagnostics-view.mjs';
 import { Duplex } from './duplex.mjs';
 import { AUDIO_INTERVALS, csv, download } from './metrics.mjs';
 import { normalizeApiKey } from './openrouter.mjs';
+import { REACTIONS } from './reactions.mjs';
 import { replay } from './replay.mjs';
 import { studio } from './studio.mjs';
 
 const $ = id => document.getElementById(id);
 const channels = { hold: 'Слухати', neutral_mhm: 'Нейтральне «угу»', attentive_ack: 'Уважне слухання', invite_continue: 'Запросити далі', take_turn: 'Відповісти' };
+for (const [name, reaction] of Object.entries(REACTIONS)) channels[name] = reaction.label;
 const languageNames = { uk: 'українською', en: 'англійською', ru: 'російською' };
 const initialPrompt = lang => `Веди природний голосовий діалог. Відповідай ${languageNames[lang]}, розмовно, короткими реченнями. Починай з короткої змістовної фрази. Пиши лише те, що має звучати вголос, без Markdown, списків та емодзі.`;
 $('prompt').value = initialPrompt('uk');
@@ -42,11 +44,24 @@ function readApiKey() {
 }
 
 function settings(key = '') {
+  const profile = $('mode').value === 'A' ? 'A' : $('duplex-profile').value;
+  const interval = Number($('cooldown').value);
+  const minPause = number('cue-min-ms', 100);
+  const overlap = $('cue-overlap').value;
+  const backchannelPolicy = {
+    minimumSpeechMs: number('cue-speech-ms', 1800), ttlMs: number('cue-ttl-ms', 1500), minimumPauseMs: minPause,
+    maximumPauseMs: Math.max(minPause, number('cue-max-ms', 700)), upcoming: number('cue-upcoming', .55),
+    ...(interval > 0 && { cooldown: interval }),
+    ...($('cue-threshold').value !== '' && { threshold: number('cue-threshold', .50) }),
+    ...($('cue-limit').value !== '' && { limit: number('cue-limit', 3) }),
+    ...(overlap !== 'auto' && { overlap: overlap === 'on' }),
+  };
   return { language: $('language').value, voice: $('voice').value, key,
     mode: $('mode').value, decision: $('decision').value, llm: $('llm').value.trim() || 'google/gemini-3.1-flash-lite',
     eou: number('eou', 0.62), vad: number('vad', 0.012), pace: $('pace').value,
-    cooldown: Number($('cooldown').value), experiment: $('speculate').value,
+    cooldown: interval < 0 ? (profile === 'A' ? 5000 : 3500) : interval, experiment: $('speculate').value,
     decisionSchema: $('decision-schema').value, asrQueueMs: Number($('asr-queue').value),
+    duplexProfile: profile, naturalness: $('naturalness').value, backchannelPolicy,
     prompt: $('prompt').value.trim() || initialPrompt($('language').value),
   };
 }
@@ -152,6 +167,12 @@ function render() {
     'Запитів / застарілих': `${report.counts.decision_requests ?? 0} / ${report.counts.decision_stale ?? 0}`,
     'Вартість Decisions': report.charges.decisions?.cost_usd == null ? '—' : `$${report.charges.decisions.cost_usd.toFixed(6)}`,
   };
+  if (engine.extended) {
+    const live = engine.duplexState();
+    pairs['Профіль дуплексу'] = `${engine.profile} · ${$('naturalness').selectedOptions[0].text}`;
+    pairs['ASR під час відтворення'] = live.input.asrActive && (live.output.assistantSpeaking || live.output.backchannelPlaying) ? 'Працює' : '—';
+    pairs['Підозра на ехо'] = live.input.echoSuspected ? 'Так' : '—';
+  }
   $('signals').replaceChildren(...Object.entries(pairs).flatMap(([name, value]) => [text('dt', name), text('dd', value)]));
   if (decisionKey !== decision) {
     decisionKey = decision;
@@ -182,10 +203,14 @@ const metricNames = {
   turn_to_playback_schedule_ms: 'Дозвіл відповіді → планування звуку, мс',
   playback_stop_command_ms: 'Команда зупинки, мс', tts_stream_cancel_settled_ms: 'Скасування потоку TTS, мс',
   barge_in_confirmation_ms: 'Приглушення → класифікація перебивання, мс',
+  overlap_interruption_confirmation_ms: 'Підтверджене перебивання, мс',
+  overlap_acknowledgment_confirmation_ms: 'Підтвердження користувача, мс', overlap_echo_confirmation_ms: 'Розпізнавання еха, мс',
   asr_worker_queue_ms: 'Очікування ASR Worker, мс', asr_wasm_push_ms: 'Виклик ASR WASM, мс',
   asr_push_with_eou_or_commit_ms: 'ASR WASM із EOU або підтвердженням тексту, мс',
   speculation_validation_ms: 'Перевірка заготовки в Jev, мс',
   discarded_speculation_wasm_ms: 'Синтез відкинутої першої фрази, мс',
+  tts_worker_wait_ms: 'Фраза → початок роботи TinyTTS, мс', tts_obsolete_worker_ms: 'Залишок скасованої роботи TinyTTS, мс',
+  pause_to_preface_ms: 'Пауза → коротка реакція перед відповіддю, мс',
   backchannel_to_schedule_ms: 'Планування реакції, мс', asr_rtf: 'ASR RTF', tts_rtf: 'TTS RTF',
   ...Object.fromEntries(AUDIO_INTERVALS.map(([key, , , label]) => [key, `${label}, мс`])),
 };
@@ -237,8 +262,7 @@ $('start').onclick = async () => {
   run.latestAction = 'Запуск локальних моделей…';
   render();
   try {
-    await run.start();
-    if (engine === run) await library.prepare(run.context, config);
+    await run.start({ prepareCues: context => library.prepare(context, config) });
   } catch (error) {
     if (engine !== run) return;
     stop();
@@ -333,7 +357,9 @@ $('replay-start').onclick = async () => {
     library.stopPreview();
     set('replay-result', 'Завантажуємо набір записів…');
     await context.resume();
-    const results = await replay(context, config, { signal: replayControl.signal, modes: [...$('replay-modes').value],
+    const selection = $('replay-modes').value;
+    const [comparison, modes] = selection.includes(':') ? selection.split(':') : ['speculation', selection];
+    const results = await replay(context, config, { signal: replayControl.signal, modes: [...modes], comparison,
       limit: Number($('replay-limit').value), prepareCues: (audio, options) => library.prepare(audio, options),
       getCue: category => library.get(category), report: value => { replayReport = value; },
       progress: (mode, done, total) => set('replay-result', `${mode} · ${done} / ${total}`) });

@@ -1,3 +1,5 @@
+import { EchoGuard } from '../src/echo-guard.mjs';
+
 class DuplexMicrophone extends AudioWorkletProcessor {
   constructor({ processorOptions }) {
     super();
@@ -14,6 +16,8 @@ class DuplexMicrophone extends AudioWorkletProcessor {
     this.dropped = 0;
     this.droppedSpeech = 0;
     this.blockSpeech = false;
+    this.sequence = 0;
+    if (processorOptions.echoGuard) this.echo = new EchoGuard(sampleRate);
     this.phase = 0;
     this.sum = 0;
     this.block = new Float32Array(640);
@@ -31,10 +35,16 @@ class DuplexMicrophone extends AudioWorkletProcessor {
 
   process(inputs, outputs) {
     const input = inputs[0]?.[0];
+    const reference = inputs[1]?.[0];
     if (!input || !this.enabled) return true;
     for (let i = 0; i < input.length; i++) {
       const value = input[i];
       const at = (currentFrame + i + 1) / sampleRate;
+      const evidence = this.echo?.push(value, reference?.[i] ?? 0);
+      if (evidence) {
+        this.echoAtGate = evidence.score >= .88;
+        this.port.postMessage({ type: 'echo', at, ...evidence });
+      }
       this.energy += value * value;
       if (++this.frames >= Math.round(sampleRate * 0.02)) this.measure(at);
       this.blockSpeech ||= this.active || this.loud > 0;
@@ -48,9 +58,10 @@ class DuplexMicrophone extends AudioWorkletProcessor {
         remaining -= weight;
         this.phase = this.sum = 0;
         if (this.offset === this.block.length) {
+          this.sequence++;
           if (this.credit > 0) {
             this.credit--;
-            this.port.postMessage({ type: 'pcm', pcm: this.block, at, speech: this.blockSpeech,
+            this.port.postMessage({ type: 'pcm', pcm: this.block, at, sequence: this.sequence, speech: this.blockSpeech,
               dropped: this.dropped, droppedSpeech: this.droppedSpeech }, [this.block.buffer]);
             this.dropped = this.droppedSpeech = 0;
             this.block = new Float32Array(640);
@@ -66,7 +77,7 @@ class DuplexMicrophone extends AudioWorkletProcessor {
       this.sum += value * remaining;
     }
     // Only the VAD gate reaches this output. The microphone never reaches the destination.
-    outputs[0][0]?.fill(this.active ? 1 : 0);
+    outputs[0][0]?.fill(this.active && !this.echoAtGate ? 1 : 0);
     return true;
   }
 
@@ -89,7 +100,7 @@ class DuplexMicrophone extends AudioWorkletProcessor {
       this.port.postMessage({ type: 'vad', active: next, at,
         edge: next ? this.since : at - this.quiet * this.frames / sampleRate });
     }
-    this.port.postMessage({ type: 'level', rms });
+    this.port.postMessage({ type: 'level', rms, quiet_ms: this.quiet * 20 });
     this.frames = this.energy = 0;
   }
 }
@@ -99,16 +110,19 @@ class DuplexOutput extends AudioWorkletProcessor {
     super();
     this.gain = 1;
     this.enabled = true;
-    this.port.onmessage = ({ data }) => { this.enabled = data; };
+    this.port.onmessage = ({ data }) => {
+      if (typeof data === 'boolean') this.enabled = data;
+      else this.cueOverlap = data.cueOverlap;
+    };
   }
 
   process(inputs, outputs) {
-    const signal = inputs[0][0], gate = inputs[1][0], out = outputs[0][0];
+    const signal = inputs[0][0], gate = inputs[1][0], cue = inputs[2]?.[0], out = outputs[0][0];
     if (!out) return true;
     for (let i = 0; i < out.length; i++) {
       const target = this.enabled && gate?.[i] > 0 ? 0.07 : 1;
       this.gain += (target - this.gain) / (sampleRate * 0.003);
-      out[i] = (signal?.[i] ?? 0) * this.gain;
+      out[i] = (signal?.[i] ?? 0) * this.gain + (cue?.[i] ?? 0) * (this.cueOverlap ? 0.65 : this.gain);
     }
     return true;
   }

@@ -13,7 +13,10 @@ const wasm = new URL('../vendor/tinytts/assets/tinytts-simd128.wasm', import.met
 const browser = process.argv[2] ?? 'C:/Program Files/Google/Chrome/Application/chrome.exe';
 const fixtureGap = Number(process.argv[3] ?? 3.4);
 const pace = process.argv[4] ?? 'responsive';
-const checkReplay = process.argv.includes('--replay');
+const checkDuplexReplay = process.argv.includes('--duplex-replay');
+const checkReplay = process.argv.includes('--replay') || checkDuplexReplay;
+const checkDuplex = process.argv.includes('--duplex');
+const duplexOnly = process.argv.includes('--duplex-only');
 assert.ok(['balanced', 'responsive'].includes(pace));
 const temporary = `.deps/browser-${Date.now()}/`;
 await mkdir(path(temporary), { recursive: true });
@@ -88,6 +91,7 @@ try {
   await send('Runtime.enable');
   await send('Page.navigate', { url: base });
   await until(() => evaluate(`!!document.querySelector('#start') && document.querySelectorAll('#wave i').length === 53`));
+  if (!duplexOnly) {
   const screenshot = await send('Page.captureScreenshot', { format: 'png' });
   await writeFile(path('reports/desktop.local.png'), Buffer.from(screenshot.data, 'base64'));
   await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
@@ -103,7 +107,7 @@ try {
   await evaluate(`document.querySelector('#key').value = ''; document.querySelector('#key').dispatchEvent(new Event('input'))`);
   await evaluate(`document.querySelector('#bench-local').click()`);
   assert.ok(await until(() => evaluate(`document.querySelector('#bench-result').textContent.includes('108/108')`)));
-  await evaluate(`document.querySelector('#mode').value = 'B'; document.querySelector('#pace').value = ${JSON.stringify(pace)}; document.querySelector('#start').click()`);
+  await evaluate(`document.querySelector('#mode').value = 'B'; document.querySelector('#duplex-profile').value = 'A'; document.querySelector('#pace').value = ${JSON.stringify(pace)}; document.querySelector('#start').click()`);
   await sleep(22000);
   const outcome = await observed();
   console.log(JSON.stringify({ pace, outcome, errors }, null, 2));
@@ -152,11 +156,14 @@ try {
     window.fetch = (url, options) => {
       if (String(url) === 'https://openrouter.ai/api/alpha/decisions') {
         const request = JSON.parse(options.body);
+        const labels = Object.keys(request.questions.backchannel_type?.criteria ?? {});
         const answers = {
           backchannel_type: { type: 'choice', choice: 'neutral_mhm', probabilities: {
-            neutral_mhm: .8, attentive_ack: .1, invite_continue: .1 } },
+            ...Object.fromEntries(labels.map(label => [label, label === 'neutral_mhm' ? .8 : .2 / (labels.length - 1)])) } },
           turn_complete: { type: 'noul', noul: .2 }, backchannel_appropriate: { type: 'noul', noul: window.mockReactionTiming ?? .2 },
           sensitive_context: { type: 'noul', noul: .2 },
+          take_turn: { type: 'noul', noul: .2 }, backchannel_upcoming: { type: 'noul', noul: .2 },
+          user_backchannel: { type: 'noul', noul: .1 }, interruption_intent: { type: 'noul', noul: .9 },
           speculation_ready: { type: 'noul', noul: .95 }, response_still_valid: { type: 'noul', noul: .95 },
           interruption_type: { type: 'choice', choice: 'interruption', probabilities: {
             interruption: .9, acknowledgment: .03, noise_or_echo: .03, uncertain: .04 } },
@@ -181,6 +188,7 @@ try {
       return localFetch(url, options);
     };
     document.querySelector('#mode').value = 'D';
+    document.querySelector('#duplex-profile').value = 'A';
     document.querySelector('#key').value = 'sk-or-v1-synthetic-test';
     document.querySelector('#start').click();
   })()`);
@@ -198,6 +206,7 @@ try {
     await evaluate(`(() => {
       document.querySelector('#key').value = 'sk-or-v1-synthetic-test';
       document.querySelector('#eou').value = '0.99';
+      document.querySelector('#replay-modes').value = ${JSON.stringify(checkDuplexReplay ? 'duplex:ABCDEF' : 'ABCDE')};
       window.mockReactionTiming = .95;
       const limit = document.querySelector('#replay-limit');
       limit.add(new Option('1', '1'));
@@ -206,19 +215,19 @@ try {
     })()`);
     await until(() => evaluate(`document.querySelector('#replay-stop').disabled`), 100000);
     const report = JSON.parse(await captureExport('json')).speech_replay;
-    assert.deepEqual(report.runs.map(run => run.mode), ['A', 'B', 'C', 'D', 'E']);
+    assert.deepEqual(report.runs.map(run => run.mode), [...(checkDuplexReplay ? 'ABCDEF' : 'ABCDE')]);
     for (const run of report.runs) {
       assert.equal(run.rows[0].id, 'clean-01');
       assert.ok(run.summary.scheduled, `Expected response audio in strategy ${run.mode}`);
       assert.equal(run.rows[0].errors.length, 0);
     }
     assert.equal(report.runs[0].summary.counts.speculative_started, undefined);
-    assert.ok(report.runs[1].summary.counts.speculative_started > 0);
-    assert.ok(report.runs[3].rows[0].speculation.some(trace => trace.steps.some(step => step.stage === 'prefetch_started')));
+    assert.ok(report.runs[checkDuplexReplay ? 3 : 1].summary.counts.speculative_started > 0);
+    assert.ok(report.runs[checkDuplexReplay ? 4 : 3].rows[0].speculation.some(trace => trace.steps.some(step => step.stage === 'prefetch_started')));
     assert.ok(report.runs.some(run => run.rows[0].backchannels.some(trace =>
       trace.steps.some(step => step.reason === 'SENSITIVE_CONTEXT'))));
-    await writeFile(path('reports/replay-smoke.local.json'), JSON.stringify(report, null, 2));
-    console.log('Replayed clean-01.wav through A–E using mocked OpenRouter responses');
+    await writeFile(path(checkDuplexReplay ? 'reports/duplex-replay-smoke.local.json' : 'reports/replay-smoke.local.json'), JSON.stringify(report, null, 2));
+    console.log(`Replayed clean-01.wav through ${checkDuplexReplay ? 'A–F' : 'A–E'} using mocked OpenRouter responses`);
     const cueSteps = await evaluate(`(async () => {
       const { Duplex } = await import('./src/duplex.mjs');
       const context = new AudioContext();
@@ -246,6 +255,98 @@ try {
     })()`);
     assert.deepEqual(cueSteps, ['permitted', 'scheduled', 'played']);
     console.log('Played the bundled Ukrainian «угу» through Web Audio with a mock permission signal');
+  }
+  }
+  if (checkDuplex || duplexOnly) {
+    const stopWav = Buffer.from(await wav(second.pcm, second.sampleRate).arrayBuffer()).toString('base64');
+    const result = await evaluate(`(async () => {
+      const { Duplex } = await import('./src/duplex.mjs');
+      const context = new AudioContext();
+      const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+      const issues = [];
+      const data = await fetch('./audio/uk/uk_neutral_mhm_2_1.wav').then(response => response.arrayBuffer());
+      const buffer = await context.decodeAudioData(data);
+      const command = await context.decodeAudioData(Uint8Array.from(atob(${JSON.stringify(stopWav)}), char => char.charCodeAt(0)).buffer);
+      const duplex = new Duplex({ language: 'uk', mode: 'D', duplexProfile: 'F', voice: 'M1', pace: 'responsive',
+        eou: .62, vad: .012, asrQueueMs: 1600, cooldown: 3500 }, { update() {}, error: message => issues.push(message),
+        cue: () => ({ id: 'uk_neutral_mhm_2_1', buffer, allowsOverlap: true }) });
+      try {
+        await duplex.start({ replayContext: context });
+        const delay = context.createDelay(.3);
+        delay.delayTime.value = .058;
+        const reflection = context.createGain();
+        reflection.gain.value = .55;
+        duplex.mix.connect(delay).connect(reflection).connect(duplex.capture);
+        duplex.transcript.draft = 'Сьогодні гарна погода. Можемо спокійно завершити цю розмову.';
+        duplex.commit('Echo fixture');
+        const clipDeadline = performance.now() + 8000;
+        while (!duplex.reply?.started && performance.now() < clipDeadline) await sleep(50);
+        const simultaneous = duplex.duplexState();
+        await sleep(2800);
+        const report = structuredClone(duplex.metrics.report());
+        const echoHistory = duplex.history.slice();
+        reflection.disconnect();
+        duplex.clear();
+        const silence = context.createConstantSource();
+        silence.offset.value = 0;
+        silence.connect(duplex.capture);
+        silence.start();
+        await sleep(250);
+        duplex.clear();
+        const now = performance.now();
+        const trace = duplex.metrics.trace('backchannels', {});
+        duplex.utteranceStart = now - 2700;
+        duplex.pauseAt = now - 390;
+        duplex.transcript.draft = 'І тут я ще хотіла додати одну деталь';
+        duplex.transcript.changedAt = now - 170;
+        duplex.backchannels.offer(duplex.state(now), {
+          backchannel_appropriate: { noul: .95 }, backchannel_upcoming: { noul: .88 }, sensitive_context: { noul: .01 },
+          backchannel_type: { choice: 'neutral_mhm', probabilities: { neutral_mhm: .9 } },
+        }, trace, now);
+        const before = duplex.metrics.counts.asr_input_frames;
+        duplex.tick();
+        await sleep(520);
+        const reaction = { steps: trace.steps, inputFramesDuringReaction: duplex.metrics.counts.asr_input_frames - before,
+          schedule: duplex.metrics.report().latency.backchannel_to_schedule_ms };
+        const feed = audio => {
+          const source = context.createBufferSource();
+          source.buffer = audio;
+          source.connect(duplex.capture);
+          source.onended = () => source.disconnect();
+          source.start(context.currentTime + .05);
+        };
+        duplex.clear();
+        duplex.transcript.draft = 'Сьогодні гарна погода. Можемо спокійно завершити цю розмову. Є ще кілька важливих речей, які я хотіла розповісти.';
+        duplex.commit('Overlap fixture');
+        const until = performance.now() + 8000;
+        while (!duplex.reply?.started && performance.now() < until) await sleep(50);
+        const activeReply = duplex.reply;
+        await sleep(180);
+        feed(buffer);
+        await sleep(1050);
+        const continued = !!activeReply?.started && duplex.reply === activeReply && !activeReply.cancelledAt;
+        feed(command);
+        const stopDeadline = performance.now() + 3200;
+        while (!(duplex.metrics.counts.overlap_interruption > 0) && performance.now() < stopDeadline) await sleep(50);
+        return { simultaneous, issues, report, echoHistory, reaction, overlap: {
+          continued, interruption: duplex.metrics.counts.overlap_interruption ?? 0,
+          endedReply: !!activeReply?.cancelledAt,
+          report: structuredClone(duplex.metrics.report()),
+        } };
+      } finally { duplex.stop(); await context.close(); }
+    })()`);
+    await writeFile(path('reports/duplex-echo.local.json'), JSON.stringify(result, null, 2));
+    assert.deepEqual(result.issues, []);
+    assert.equal(result.simultaneous.input.asrActive, true);
+    assert.equal(result.simultaneous.output.assistantSpeaking, true);
+    assert.ok(result.report.counts.echo_candidate_windows > 0);
+    assert.equal(result.report.counts.overlap_interruption ?? 0, 0);
+    assert.equal(result.echoHistory.filter(turn => turn.role === 'user').length, 1);
+    assert.ok(result.reaction.steps.some(step => step.stage === 'played'));
+    assert.ok(result.reaction.inputFramesDuringReaction > 5);
+    assert.equal(result.overlap.continued, true, 'Expected the actual WAV «угу» to leave substantive playback active');
+    assert.ok(result.overlap.interruption > 0 && result.overlap.endedReply, 'Expected the spoken stop fixture to cancel the active reply');
+    console.log('Profile F kept ASR active during playback and detected delayed digital echo');
   }
   assert.deepEqual(errors, []);
 } finally {
