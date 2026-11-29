@@ -1,13 +1,17 @@
 import { IncrementalSegmenter, TinyTTS } from '../vendor/tinytts/tinytts.mjs';
 
-export async function loadSpeech(signal, onProgress) {
+export async function loadSpeech(signal, onProgress, { mode = 'w4a8-asym', warmup = false, language = 'uk', voice = 'M1' } = {}) {
   const sdk = new TinyTTS();
   const local = new URL('../models/tts/small.st3', import.meta.url);
   const present = await fetch(local, { method: 'HEAD', signal }).then(response => response.ok &&
     Number(response.headers.get('content-length')) === 74097274).catch(() => false);
   try {
-    const model = await sdk.loadProfile('small', { signal, onProgress,
+    const model = await sdk.loadProfile('small', { signal, onProgress, mode,
       ...(present && { baseUrl: new URL('.', local) }) });
+    if (warmup && !signal?.aborted) {
+      // Pre-warm WASM pages, quantized backend session, and vocoder buffers off the Turn-1 critical path.
+      await sdk.synthesize('Так.', { language, voice, steps: 5, mode }).catch(() => {});
+    }
     return { sdk, model };
   } catch (error) {
     sdk.dispose();
@@ -16,7 +20,7 @@ export async function loadSpeech(signal, onProgress) {
 }
 
 export function voiceOptions(settings) {
-  return { language: settings.language, voice: settings.voice, steps: 5, mode: 'w4a8-asym', maxQueuedChunks: 1,
+  return { language: settings.language, voice: settings.voice, steps: 5, mode: 'w4a8-asym', maxQueuedChunks: 2,
     ...(settings.pace === 'responsive' && { speed: 1.13 }) };
 }
 
@@ -54,44 +58,142 @@ export async function* prefetchedChunks(stream, firstChunk, signal) {
   } finally { await stream.return?.(); }
 }
 
-export async function* labeledPhrases(sdk, deltas, settings, signal, onPhrase) {
-  const segmenter = new IncrementalSegmenter({ language: settings.language });
-  async function* phrases() {
-    for await (const delta of deltas) yield* segmenter.push(delta);
-    yield* segmenter.flush();
+/**
+ * Pipelined phrase synthesis with per-phrase text attribution and full AbortSignal cancellation.
+ * Uses TinyTTS.synthesizeStream (lookahead worker queue + tinytts_stream_cancel) so chunk N+1
+ * synthesizes while chunk N is playing, eliminating inter-sentence dead air.
+ */
+export async function* labeledPhrases(sdk, deltas, settings, signal, onPhrase, onFirstAudioStage) {
+  if (typeof sdk.synthesizeStream === 'function') {
+    const stream = sdk.synthesizeStream(deltas, {
+      ...voiceOptions(settings),
+      signal,
+      onFirstAudioStage,
+      onChunkSynthesized: (chunk, readyAt, receivedAt) => onPhrase(chunk, readyAt, receivedAt),
+    });
+    yield* stream;
+    return;
   }
+  // Fallback for minimal mocks implementing only synthesize(): bounded 2-slot prefetch queue.
+  const segmenter = new IncrementalSegmenter({ language: settings.language });
   const started = performance.now();
-  for await (const text of phrases()) {
-    signal.throwIfAborted();
-    const ready = performance.now();
-    const chunk = await sdk.synthesize(text, voiceOptions(settings));
-    const received = performance.now();
-    onPhrase({ ...chunk, text }, ready, received);
-    signal.throwIfAborted();
-    yield { ...chunk, text, ttfaMs: received - started };
+  const options = voiceOptions(settings);
+  const queue = [];
+  let done = false;
+  let failure = null;
+  let wakeConsumer = null;
+  let wakeProducer = null;
+
+  const producer = (async () => {
+    try {
+      const pushSeg = async (text) => {
+        while (!signal.aborted && queue.length >= 2) {
+          await new Promise(resolve => { wakeProducer = resolve; });
+        }
+        if (signal.aborted) return;
+        const ready = performance.now();
+        const chunk = await sdk.synthesize(text, options);
+        const received = performance.now();
+        const enriched = { ...chunk, text, ttfaMs: received - started };
+        onPhrase(enriched, ready, received);
+        if (signal.aborted) return;
+        queue.push(enriched);
+        wakeConsumer?.(); wakeConsumer = null;
+      };
+      for await (const delta of deltas) {
+        if (signal.aborted) break;
+        for (const text of segmenter.push(delta)) await pushSeg(text);
+      }
+      if (!signal.aborted) {
+        for (const text of segmenter.flush()) await pushSeg(text);
+      }
+    } catch (error) {
+      if (!signal.aborted) failure = error;
+    } finally {
+      done = true;
+      wakeConsumer?.(); wakeConsumer = null;
+    }
+  })();
+
+  try {
+    for (;;) {
+      while (!queue.length && !done && !failure && !signal.aborted) {
+        await new Promise(resolve => { wakeConsumer = resolve; });
+      }
+      signal.throwIfAborted();
+      if (queue.length) {
+        const next = queue.shift();
+        wakeProducer?.(); wakeProducer = null;
+        yield next;
+        continue;
+      }
+      if (failure) throw failure;
+      if (done) break;
+    }
+    await producer;
+  } finally {
+    wakeProducer?.(); wakeProducer = null;
   }
 }
 
-// One active Web Audio source. Pausing preserves its offset without suspending capture.
+/**
+ * Estimate spoken prefix of a chunk interrupted mid-playback using proportional word timing.
+ */
+export function playedPrefix(text, fraction) {
+  const clean = (text ?? '').trim();
+  if (!clean || !Number.isFinite(fraction) || fraction < 0.12) return '';
+  if (fraction >= 0.90) return clean;
+  const words = clean.split(/\s+/u);
+  if (words.length <= 1) return fraction >= 0.5 ? clean : '';
+  const totalChars = words.reduce((sum, w) => sum + w.length + 1, 0);
+  const targetChars = totalChars * fraction;
+  let acc = 0;
+  const kept = [];
+  for (const word of words) {
+    acc += word.length + 1;
+    kept.push(word);
+    if (acc >= targetChars) break;
+  }
+  return kept.join(' ');
+}
+
+// Lookahead hardware-clock Web Audio player with click-free soft fading, eager chunk
+// prefetching (so TTS synthesizes chunk N+1 while chunk N plays), and exact offset tracking.
 export class Output {
   constructor(context, node) {
     this.context = context;
     this.node = node;
     this.id = 0;
     this.paused = false;
+    this.activePlayback = null;
+  }
+
+  currentProgress() {
+    const active = this.activePlayback;
+    if (!active) return null;
+    const elapsed = this.paused
+      ? active.offset
+      : Math.max(0, Math.min(active.duration, active.offset + Math.max(0, this.context.currentTime - active.startedAt)));
+    return {
+      chunk: active.chunk,
+      offset: elapsed,
+      duration: active.duration,
+      fraction: active.duration > 0 ? Math.max(0, Math.min(1, elapsed / active.duration)) : 0,
+    };
   }
 
   stop() {
     this.id++;
-    this.interruptSource?.();
+    this.interruptSource?.(true);
     this.resumeWaiter?.();
     this.paused = false;
+    this.activePlayback = null;
   }
 
   pause() {
     if (this.paused) return;
     this.paused = true;
-    this.interruptSource?.();
+    this.interruptSource?.(false);
   }
 
   resume() {
@@ -112,10 +214,65 @@ export class Output {
     this.stop();
     const id = this.id;
     let previousEnd = null;
-    const abort = () => { if (id === this.id) this.stop(); };
+    let nextStartTime = 0;
+    const abort = () => {
+      if (id !== this.id) return;
+      this.stop();
+      wakeConsumer?.(); wakeConsumer = null;
+      wakeProducer?.(); wakeProducer = null;
+    };
     signal.addEventListener('abort', abort, { once: true });
+
+    // Background eager prefetch pulls up to 2 chunks ahead while current audio plays.
+    const getIter = chunks[Symbol.asyncIterator] ?? chunks[Symbol.iterator];
+    const iterator = getIter.call(chunks);
+    const readyQueue = [];
+    let producerDone = false;
+    let producerError = null;
+    let wakeConsumer = null;
+    let wakeProducer = null;
+
+    const prefetch = (async () => {
+      try {
+        while (id === this.id && !signal.aborted) {
+          while (readyQueue.length >= 2 && id === this.id && !signal.aborted) {
+            await new Promise(resolve => { wakeProducer = resolve; });
+          }
+          if (id !== this.id || signal.aborted) break;
+          const step = await iterator.next();
+          if (id !== this.id || signal.aborted) break;
+          if (step.done) break;
+          readyQueue.push(step.value);
+          wakeConsumer?.(); wakeConsumer = null;
+        }
+      } catch (error) {
+        if (id === this.id && !signal.aborted) producerError = error;
+      } finally {
+        producerDone = true;
+        wakeConsumer?.(); wakeConsumer = null;
+      }
+    })();
+
+    const nextChunk = async () => {
+      while (!readyQueue.length && !producerDone && !producerError && id === this.id && !signal.aborted) {
+        await new Promise(resolve => { wakeConsumer = resolve; });
+      }
+      signal.throwIfAborted();
+      if (id !== this.id) throw new DOMException('Playback changed', 'AbortError');
+      if (readyQueue.length) {
+        const item = readyQueue.shift();
+        wakeProducer?.(); wakeProducer = null;
+        return { done: false, value: item };
+      }
+      if (producerError) throw producerError;
+      return { done: true };
+    };
+
     try {
-      for await (const chunk of chunks) {
+      for (;;) {
+        const step = await nextChunk();
+        if (step.done) break;
+        const chunk = step.value;
         await this.wait(signal, id);
         const context = this.context;
         const buffer = chunk.buffer ?? context.createBuffer(1, chunk.pcm.length, chunk.sampleRate);
@@ -124,25 +281,83 @@ export class Output {
         onChunk(chunk, gap);
         let offset = 0;
         let scheduled = false;
+        const hasEnvelope = typeof context.createGain === 'function';
+
         while (offset < buffer.duration) {
           await this.wait(signal, id);
           offset = await new Promise(resolve => {
             const source = context.createBufferSource();
             source.buffer = buffer;
-            source.connect(this.node);
-            const start = context.currentTime;
-            const settle = (next) => {
+            let env = null;
+            if (hasEnvelope) {
+              env = context.createGain();
+              source.connect(env);
+              env.connect(this.node);
+            } else {
+              source.connect(this.node);
+            }
+
+            const nowCtx = context.currentTime;
+            const startAt = hasEnvelope && !scheduled && nextStartTime > nowCtx && nextStartTime - nowCtx <= 0.45
+              ? nextStartTime
+              : (hasEnvelope ? nowCtx : 0);
+            const effectiveStart = hasEnvelope ? startAt : nowCtx;
+
+            if (env) {
+              // 6 ms click-free fade-in (especially important on resume after soft-pause).
+              const fadeIn = offset > 0 ? 0.012 : 0.005;
+              env.gain.setValueAtTime(0.0001, effectiveStart);
+              env.gain.linearRampToValueAtTime(1.0, effectiveStart + fadeIn);
+            }
+
+            this.activePlayback = { chunk, offset, duration: buffer.duration, startedAt: effectiveStart };
+            const cleanup = () => {
               source.onended = null;
-              source.disconnect();
+              try { source.disconnect(); } catch {}
+              try { env?.disconnect(); } catch {}
+            };
+            let settled = false;
+            const settle = (next, deferDisconnect = false) => {
+              if (settled) return;
+              settled = true;
+              if (deferDisconnect) {
+                source.onended = cleanup;
+                setTimeout(cleanup, 30);
+              } else {
+                cleanup();
+              }
               this.interruptSource = null;
+              if (this.activePlayback?.chunk === chunk) {
+                this.activePlayback.offset = next;
+              }
               resolve(next);
             };
-            this.interruptSource = () => {
-              source.stop();
-              settle(Math.max(0, Math.min(buffer.duration, offset + context.currentTime - start) - 0.045));
+
+            this.interruptSource = (stopping) => {
+              const t = context.currentTime;
+              const played = Math.max(0, Math.min(buffer.duration, offset + Math.max(0, t - effectiveStart)));
+              const resumeAt = stopping ? played : Math.max(0, played - 0.06);
+              let fading = false;
+              if (env && t >= effectiveStart) {
+                const fadeOut = 0.012;
+                try {
+                  env.gain.cancelScheduledValues(t);
+                  env.gain.setValueAtTime(Math.max(0.0001, env.gain.value), t);
+                  env.gain.linearRampToValueAtTime(0.0001, t + fadeOut);
+                  source.stop(t + fadeOut + 0.002);
+                  fading = true;
+                } catch {
+                  try { source.stop(); } catch {}
+                }
+              } else {
+                try { source.stop(); } catch {}
+              }
+              nextStartTime = 0;
+              settle(resumeAt, fading);
             };
+
             source.onended = () => settle(buffer.duration);
-            source.start(0, offset);
+            source.start(startAt, offset);
             if (!scheduled) {
               scheduled = true;
               onScheduled(chunk, performance.now());
@@ -150,13 +365,24 @@ export class Output {
           });
         }
         await this.wait(signal, id);
+        this.activePlayback = null;
         onPlayed(chunk);
-        previousEnd = context.currentTime + (chunk.pauseMs ?? 0) / 1000;
-        if (chunk.pauseMs > 0) await new Promise(resolve => setTimeout(resolve, Math.min(chunk.pauseMs, 400)));
+        const pauseSec = chunk.pauseMs > 0 ? Math.min(chunk.pauseMs, 400) / 1000 : 0;
+        previousEnd = context.currentTime + pauseSec;
+        if (hasEnvelope) {
+          nextStartTime = previousEnd;
+        } else if (pauseSec > 0) {
+          await new Promise(resolve => setTimeout(resolve, pauseSec * 1000));
+        }
       }
     } finally {
       signal.removeEventListener('abort', abort);
+      wakeProducer?.(); wakeProducer = null;
+      wakeConsumer?.(); wakeConsumer = null;
+      this.activePlayback = null;
       if (id === this.id) this.stop();
+      void iterator.return?.().catch?.(() => {});
+      void prefetch.catch(() => {});
     }
   }
 }

@@ -103,7 +103,7 @@ export class TinyTTS {
         }
     }
 
-    async load(source, { onProgress, signal, cache = false, cacheKey, cacheName } = {}) {
+    async load(source, { onProgress, signal, cache = false, cacheKey, cacheName, mode } = {}) {
         if (signal?.aborted) throw createAbortError();
         if (!(source instanceof Blob)) {
             const info = typeof source === "string" || source instanceof URL ? { url: source } : source;
@@ -119,7 +119,8 @@ export class TinyTTS {
                 cacheName,
             };
         }
-        const { id, promise } = this.#send("load", { source, config: this.#config }, onProgress);
+        const config = mode ? { ...this.#config, initialMode: mode } : this.#config;
+        const { id, promise } = this.#send("load", { source, config }, onProgress);
         if (!signal) return promise;
         return new Promise((resolve, reject) => {
             const onAbort = () => {
@@ -148,11 +149,11 @@ export class TinyTTS {
         });
     }
 
-    async loadProfile(profileId, { onProgress, signal, cache = true, cacheName, baseUrl } = {}) {
+    async loadProfile(profileId, { onProgress, signal, cache = true, cacheName, baseUrl, mode } = {}) {
         const profile = resolveProfile(profileId, { baseUrl });
         const result = await this.load(
             { url: profile.url, byteLength: profile.bytes },
-            { onProgress, signal, cache, cacheKey: profile.cacheKey, cacheName },
+            { onProgress, signal, cache, cacheKey: profile.cacheKey, cacheName, mode },
         );
         return { ...result, profile: profile.id };
     }
@@ -168,7 +169,7 @@ export class TinyTTS {
     }
 
     async *synthesizeStream(input, options = {}) {
-        const { signal, maxQueuedChunks = 4, onFirstAudioStage, ...synthOptions } = options ?? {};
+        const { signal, maxQueuedChunks = 4, onFirstAudioStage, onChunkSynthesized, ...synthOptions } = options ?? {};
         if (!Number.isInteger(maxQueuedChunks) || maxQueuedChunks < 1 || maxQueuedChunks > 32) {
             throw new TypeError("maxQueuedChunks must be an integer between 1 and 32.");
         }
@@ -192,6 +193,7 @@ export class TinyTTS {
         let pendingPushes = 0;
         let firstChunkTtfaMs = null;
         let firstPhrase = false;
+        const pushedMeta = isIncremental ? [] : [{ text: input, readyAt: startedAt }];
         const markFirstPhrase = () => {
             if (firstPhrase) return;
             firstPhrase = true;
@@ -253,6 +255,8 @@ export class TinyTTS {
                             }
                             if (aborted || failure) break;
                             markFirstPhrase();
+                            const readyAt = performance.now();
+                            pushedMeta.push({ text: seg, readyAt });
                             await this.#send("stream-push", { streamId, text: seg }).promise;
                             pushedAny = true;
                             workerHasText = true;
@@ -264,6 +268,8 @@ export class TinyTTS {
                         const tail = segmenter.flush();
                         for (const seg of tail) {
                             markFirstPhrase();
+                            const readyAt = performance.now();
+                            pushedMeta.push({ text: seg, readyAt });
                             await this.#send("stream-push", { streamId, text: seg }).promise;
                             pushedAny = true;
                             workerHasText = true;
@@ -296,7 +302,14 @@ export class TinyTTS {
                             continue;
                         }
                         const chunk = await this.#send("stream-next", { streamId }).promise;
-                        if (aborted || failure) break;
+                        if (aborted) {
+                            if (chunk) {
+                                const meta = pushedMeta.shift();
+                                onChunkSynthesized?.({ ...chunk, text: meta?.text ?? "" }, meta?.readyAt ?? startedAt, performance.now());
+                            }
+                            break;
+                        }
+                        if (failure) break;
                         if (chunk === null) {
                             workerHasText = false;
                             if (pendingPushes > 0) {
@@ -311,15 +324,20 @@ export class TinyTTS {
                             pendingPushes -= 1;
                             notify(wakeProducer); wakeProducer = null;
                         }
+                        const receivedAt = performance.now();
+                        const meta = pushedMeta.shift();
+                        const text = meta?.text ?? "";
+                        const readyAt = meta?.readyAt ?? startedAt;
                         if (firstChunkTtfaMs === null) {
-                            const receivedAt = performance.now();
                             firstChunkTtfaMs = receivedAt - startedAt;
                             const wasmStart = chunk.synthesisStartEpochMs - performance.timeOrigin;
                             onFirstAudioStage?.("wasm_start", wasmStart);
                             onFirstAudioStage?.("wasm_end", wasmStart + chunk.synthesisMs);
                             onFirstAudioStage?.("first_pcm", receivedAt);
                         }
-                        pcmQueue.push({ ...chunk, ttfaMs: firstChunkTtfaMs });
+                        const enriched = { ...chunk, text, readyAt, ttfaMs: firstChunkTtfaMs };
+                        onChunkSynthesized?.(enriched, readyAt, receivedAt);
+                        pcmQueue.push(enriched);
                         notify(wakeConsumer); wakeConsumer = null;
                         if (chunk.isLast) break;
                     }

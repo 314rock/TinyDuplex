@@ -24,6 +24,7 @@ export class Metrics {
   counts = {};
   peaks = {};
   timeline = [];
+  timelineVersion = 0;
   charges = {};
   traces = { responses: [], backchannels: [], speculation: [] };
 
@@ -41,6 +42,7 @@ export class Metrics {
   event(stage, action = '') {
     this.timeline.push({ ms: Math.round(performance.now() - this.startedAt), stage, action });
     if (this.timeline.length > 160) this.timeline.shift();
+    this.timelineVersion++;
   }
 
   trace(group, metadata) {

@@ -18,8 +18,8 @@ $('language').onchange = event => {
 };
 
 const library = studio();
-let engine, lastReport, bench, benchmarkReport, replayControl, replayReport, displayError = '', renderAt = 0;
-let historyKey, decisionKey, timelineKey, waveIndex = 0;
+let engine, lastReport, bench, benchmarkReport, replayControl, replayReport, displayError = '', renderAt = 0, waveAt = 0, renderScheduled = false;
+let historyVersion = -1, decisionKey, timelineVersion = -1, waveIndex = 0;
 const bars = Array.from({ length: 53 }, () => document.createElement('i'));
 $('wave').append(...bars);
 const text = (tag, content) => Object.assign(document.createElement(tag), { textContent: content });
@@ -116,11 +116,20 @@ function showDiagnostics(report) {
   });
 }
 
+function scheduleRender() {
+  if (renderScheduled) return;
+  renderScheduled = true;
+  const run = () => { renderScheduled = false; render(); };
+  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run);
+  else queueMicrotask(run);
+}
+
 function render() {
   status();
   showRouting(engine?.metrics.session ?? lastReport?.session);
   const now = performance.now();
-  if (now - renderAt >= 60) {
+  if (now - waveAt >= 60) {
+    waveAt = now;
     const level = Math.min(1, (engine?.ready ? engine.level ?? 0 : 0) * 12);
     for (let i = 0; i < bars.length; i++) {
       const envelope = Math.pow(Math.sin(Math.PI * (i + 0.5) / bars.length), 1.4);
@@ -137,9 +146,8 @@ function render() {
   set('committed', engine.transcript.committed);
   set('partial', engine.transcript.draft);
   set('reply', engine.reply?.approved ? engine.reply.text : '');
-  const history = JSON.stringify(engine.history);
-  if (historyKey !== history) {
-    historyKey = history;
+  if (historyVersion !== engine.historyVersion) {
+    historyVersion = engine.historyVersion;
     const container = $('history');
     container.replaceChildren(...engine.history.map(turn => {
       const row = text('p', '');
@@ -149,7 +157,7 @@ function render() {
     }));
     container.scrollTop = container.scrollHeight;
   }
-  if (now - renderAt < 200) return;
+  if (now - renderAt < 250) return;
   renderAt = now;
   const state = engine.state(now), decision = engine.lastDecision, report = engine.metrics.report(now);
   const output = { silent: 'Тиша', speaking: 'Асистент говорить', ducked: 'Приглушено', interrupted: 'Перебито', backchannel: 'Коротка реакція' };
@@ -186,10 +194,9 @@ function render() {
       return row;
     }));
   }
-  const timeline = report.timeline.slice(-40).reverse();
-  const key = JSON.stringify(timeline);
-  if (timelineKey !== key) {
-    timelineKey = key;
+  if (timelineVersion !== engine.metrics.timelineVersion) {
+    timelineVersion = engine.metrics.timelineVersion;
+    const timeline = report.timeline.slice(-40).reverse();
     $('timeline').replaceChildren(...timeline.map(item => text('li', `${item.ms} мс · ${item.stage} · ${item.action}`)));
   }
   drawMetrics(report);
@@ -241,6 +248,8 @@ function stop() {
   engine?.stop();
   if (engine) lastReport = engine.metrics.report();
   engine = null;
+  historyVersion = -1;
+  timelineVersion = -1;
   library.release();
   $('key').value = '';
   for (const id of ['history', 'committed', 'partial', 'reply']) $(id).textContent = '';
@@ -254,7 +263,7 @@ $('start').onclick = async () => {
   catch (error) { displayError = error.message; render(); return; }
   library.stopPreview();
   const config = settings(key);
-  const run = new Duplex(config, { update: render, error: message => {
+  const run = new Duplex(config, { update: scheduleRender, error: message => {
     if (engine === run) { displayError = message; render(); }
   },
     cue: category => library.get(category) });

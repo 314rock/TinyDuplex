@@ -1,5 +1,6 @@
-import { labeledPhrases, loadSpeech, Output, prefetchedChunks, shortOpening, voiceOptions } from './audio.mjs';
+import { labeledPhrases, loadSpeech, Output, playedPrefix, prefetchedChunks, shortOpening, voiceOptions } from './audio.mjs';
 import { BackchannelController } from './backchannels.mjs';
+import { createAudioRing } from './dsp.mjs';
 import { InterruptionController } from './interruption.mjs';
 import { DUPLEX_OVERLAP_QUESTIONS, DUPLEX_PREDICTION_QUESTIONS, DUPLEX_TURN_QUESTIONS,
   fuse, LEGACY_TURN_QUESTIONS, normalized, overlapType, OVERLAP_QUESTIONS, PACES, PREDICTION_QUESTIONS,
@@ -50,19 +51,35 @@ export class Duplex {
     });
     this.transcript = new Transcript();
     this.history = [];
+    this.historyVersion = 0;
     this.epoch = 1;
     this.pendingFrames = 0;
+    this.pendingRingSkips = 0;
     this.asrBacklog = [];
     this.sequence = 0;
     this.decisionAt = -Infinity;
+    this.checkedPauseBucket = -1;
     this.outputState = 'silent';
     this.generationState = 'idle';
+    this.assistantOutputActive = false;
     this.cues = [];
     this.utteranceStart = null;
     this.pauseAt = null;
     this.inputTiming = {};
     this.lastSpoken = '';
     this.latestAction = 'Готово до розмови';
+  }
+
+  setOutputGain(targetGain, rampMs = 14) {
+    this.gate?.port.postMessage({ targetGain, rampMs });
+  }
+
+  syncAssistantActive() {
+    const active = ['speaking', 'backchannel', 'ducked'].includes(this.outputState);
+    if (active !== this.assistantOutputActive) {
+      this.assistantOutputActive = active;
+      this.capture?.port.postMessage({ type: 'assistant', active });
+    }
   }
 
   get semantic() { return !!this.settings.key && ['C', 'D'].includes(this.settings.mode); }
@@ -81,7 +98,9 @@ export class Duplex {
   }
 
   isEchoDominant(at) {
-    return (this.echoWindows?.filter(window => window.at <= at + .03 && window.at >= at - .25 && window.score >= .88).length ?? 0) >= 2;
+    return (this.echoWindows?.filter(window =>
+      window.at <= at + .03 && window.at >= at - .28 && window.score >= .85 && !window.doubleTalk
+    ).length ?? 0) >= 2;
   }
 
   async start({ replayContext, prepareCues } = {}) {
@@ -90,6 +109,8 @@ export class Duplex {
     const Context = contextClass();
     this.replay = !!replayContext;
     this.context = replayContext ?? new Context({ latencyHint: 'interactive' });
+    this.ring = typeof SharedArrayBuffer === 'function' && globalThis.crossOriginIsolated
+      ? createAudioRing(65536) : null;
     const mic = replayContext ? null : navigator.mediaDevices.getUserMedia({ audio: {
       channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true,
     } }).then(stream => {
@@ -106,13 +127,14 @@ export class Duplex {
         if (data.type === 'error') this.ready ? this.fail(data.detail) : reject(new Error(data.detail));
         if (data.type === 'events') this.asr(data);
       };
-      this.worker.postMessage({ type: 'init', language: this.settings.language, epoch: this.epoch });
+      this.worker.postMessage({ type: 'init', language: this.settings.language, epoch: this.epoch,
+        ...(this.ring && { ringSab: this.ring.sab, ringCapacity: this.ring.capacity }) });
       signal.addEventListener('abort', () => reject(signal.reason), { once: true });
     });
     const tts = loadSpeech(signal, ({ loadedBytes, totalBytes }) => {
       this.latestAction = `Завантаження голосу · ${(loadedBytes / 1e6).toFixed(0)} / ${(totalBytes / 1e6).toFixed(0)} МБ`;
       this.update();
-    }).then(({ sdk, model }) => {
+    }, { mode: 'w4a8-asym', warmup: !replayContext, language: this.settings.language, voice: this.settings.voice }).then(({ sdk, model }) => {
       if (!this.active) sdk.dispose();
       signal.throwIfAborted();
       this.tts = sdk;
@@ -124,22 +146,27 @@ export class Duplex {
     signal.throwIfAborted();
     this.capture = new AudioWorkletNode(this.context, 'duplex-microphone', {
       numberOfInputs: this.echoEnabled ? 2 : 1, channelCount: 1, channelCountMode: 'explicit', outputChannelCount: [1],
-      processorOptions: { threshold: this.settings.vad, echoGuard: this.echoEnabled },
+      processorOptions: { threshold: this.settings.vad, echoGuard: this.echoEnabled,
+        ...(this.ring && { ringSab: this.ring.sab, ringCapacity: this.ring.capacity }) },
     });
     this.gate = new AudioWorkletNode(this.context, 'duplex-output', { numberOfInputs: this.extended ? 3 : 2, outputChannelCount: [1] });
+    this.gate.port.postMessage({ useGateInput: false, targetGain: 1 });
     this.gate.port.postMessage(this.settings.mode !== 'A');
     const mix = this.context.createGain();
     mix.connect(this.gate);
-    if (this.echoEnabled) mix.connect(this.capture, 0, 1);
     this.mix = mix;
     this.output = new Output(this.context, mix);
     if (this.extended) {
       this.cueMix = this.context.createGain();
       this.cueMix.connect(this.gate, 0, 2);
-      if (this.echoEnabled) this.cueMix.connect(this.capture, 0, 1);
       this.cueOutput = new Output(this.context, this.cueMix);
     }
-    this.capture.connect(this.gate, 0, 1);
+    // Pure DAG (no feedback cycle): actual post-gain, post-cueMix speaker signal feeds EchoGuard.
+    if (this.echoEnabled) this.gate.connect(this.capture, 0, 1);
+    // Keep capture pulled every render quantum while guaranteeing microphone never reaches speakers.
+    this.captureSink = this.context.createGain();
+    this.captureSink.gain.value = 0;
+    this.capture.connect(this.captureSink).connect(this.context.destination);
     if (replayContext) {
       this.silentOutput = this.context.createGain();
       this.silentOutput.gain.value = 0;
@@ -165,17 +192,24 @@ export class Duplex {
   captureEvent(data) {
     if (!this.active) return;
     if (data.type === 'pcm') this.capture.port.postMessage('credit');
-    if (this.muted) return;
+    if (this.muted) {
+      if (data.type === 'pcm' && data.pcm?.buffer instanceof ArrayBuffer) {
+        this.capture?.port.postMessage({ type: 'recycle', buffer: data.pcm.buffer }, [data.pcm.buffer]);
+      } else if (data.type === 'pcm-ring') {
+        this.pendingRingSkips++;
+      }
+      return;
+    }
     if (data.type === 'level') { this.level = data.rms; this.troughMs = data.quiet_ms; }
     if (data.type === 'echo') {
       this.echoEvidence = data;
       this.echoWindows ??= [];
       this.echoWindows.push(data);
       if (this.echoWindows.length > 25) this.echoWindows.shift();
-      if (data.score >= .88) this.metrics.count('echo_candidate_windows');
+      if (data.score >= .85 && !data.doubleTalk) this.metrics.count('echo_candidate_windows');
     }
     if (data.type === 'vad') this.vad(data);
-    if (data.type !== 'pcm') return;
+    if (data.type !== 'pcm' && data.type !== 'pcm-ring') return;
     if (data.dropped) {
       this.metrics.count('capture_dropped_frames', data.dropped);
       this.metrics.count('capture_dropped_vad_speech', data.droppedSpeech ?? 0);
@@ -191,12 +225,24 @@ export class Duplex {
     }
     const slots = this.pendingFrames + this.asrBacklog.length;
     if (slots * ASR_FRAME_MS >= this.metrics.session.asr_queue_ms) {
-      const spare = this.echoEnabled && data.speech ? this.asrBacklog.findIndex(frame => !frame.speech) : -1;
-      if (spare < 0) { this.dropFrame(data); return; }
-      this.dropFrame(this.asrBacklog.splice(spare, 1)[0]);
+      if (data.type === 'pcm-ring') {
+        // Strict FIFO eviction on SharedArrayBuffer ring keeps read pointer synchronized.
+        if (this.asrBacklog.length) {
+          this.dropFrame(this.asrBacklog.shift());
+          this.pendingRingSkips++;
+        } else {
+          this.dropFrame(data);
+          this.pendingRingSkips++;
+          return;
+        }
+      } else {
+        const spare = this.echoEnabled && data.speech ? this.asrBacklog.findIndex(frame => !frame.speech) : -1;
+        if (spare < 0) { this.dropFrame(data); return; }
+        this.dropFrame(this.asrBacklog.splice(spare, 1)[0]);
+      }
     }
     data.queuedAt = performance.timeOrigin + performance.now();
-    if (this.echoEnabled) {
+    if (this.echoEnabled || data.type === 'pcm-ring') {
       this.asrBacklog.push(data);
       this.metrics.peak('asr_queue_audio_ms', (this.pendingFrames + this.asrBacklog.length) * ASR_FRAME_MS);
       this.flushASR();
@@ -209,6 +255,9 @@ export class Duplex {
     this.metrics.count(data.speech ? 'asr_dropped_vad_speech' : 'asr_dropped_vad_quiet');
     if (data.speech) this.metrics.count('asr_lost_speech_ms', ASR_FRAME_MS);
     if (this.reply?.ttsStreamOpen) this.metrics.count('asr_dropped_while_tts_stream_open');
+    if (data.type === 'pcm' && data.pcm?.buffer instanceof ArrayBuffer) {
+      this.capture?.port.postMessage({ type: 'recycle', buffer: data.pcm.buffer }, [data.pcm.buffer]);
+    }
   }
 
   flushASR() {
@@ -225,13 +274,25 @@ export class Duplex {
       }
       this.asrSequence = data.sequence;
     }
-    this.worker.postMessage({ type: 'pcm', pcm: data.pcm, at: data.at, sequence: data.sequence, epoch: this.epoch,
-      sentAt: data.queuedAt }, [data.pcm.buffer]);
+    if (data.type === 'pcm-ring') {
+      const skipBefore = this.pendingRingSkips;
+      this.pendingRingSkips = 0;
+      this.worker.postMessage({ type: 'pcm-ring', at: data.at, sequence: data.sequence, epoch: this.epoch,
+        speech: data.speech, sentAt: data.queuedAt, skipBefore });
+    } else {
+      this.worker.postMessage({ type: 'pcm', pcm: data.pcm, at: data.at, sequence: data.sequence, epoch: this.epoch,
+        speech: data.speech, sentAt: data.queuedAt }, [data.pcm.buffer]);
+    }
   }
 
-  vad({ active, at, edge }) {
+  vad({ active, at, edge, echoAtGate }) {
     const now = performance.now();
     const estimate = now - Math.max(0, this.context.currentTime - edge) * 1000;
+    // Ignore assistant's own speaker echo detected by EchoGuard during playback.
+    if (active && this.echoEnabled && (echoAtGate || this.isEchoDominant(at)) && (this.reply?.approved || this.cueAbort)) {
+      this.metrics.count('echo_vad_suppressed');
+      return;
+    }
     this.speaking = active;
     if (active || !this.predictingTurn) this.dropDecision(active ? 'SPEECH_RESUMED' : 'PAUSE_STARTED');
     if (active) {
@@ -245,6 +306,7 @@ export class Duplex {
       this.eou = null;
       this.utteranceStart ??= estimate;
       this.checkedRevision = null;
+      this.checkedPauseBucket = -1;
       this.closeReaction('SPEECH_RESUMED');
       this.lastDecision = null;
       if (this.settings.mode !== 'A') {
@@ -254,8 +316,11 @@ export class Duplex {
           if (!this.reply.started) this.cancelReply('Нова репліка перед відтворенням');
           else if (!this.overlap) {
             this.overlap = { startedAt: now };
-            if (!this.echoEnabled) this.output.pause();
+            // Always soft-pause playback (with click-free fade) so words are never skipped silently.
+            this.output.pause();
+            this.setOutputGain(0.07, 14);
             this.outputState = 'ducked';
+            this.syncAssistantActive();
             this.metrics.record('barge_in_main_estimate_ms', now - estimate);
             this.metrics.event('playback', 'duck');
           }
@@ -268,12 +333,16 @@ export class Duplex {
       this.inputTiming.speech_end = estimate;
       this.inputTiming.vad_pause = now;
       this.checkedRevision = null;
+      this.checkedPauseBucket = -1;
       this.metrics.event('vad', 'speech end');
     }
     this.update();
   }
 
   asr(data) {
+    if (data.recycle instanceof ArrayBuffer) {
+      this.capture?.port.postMessage({ type: 'recycle', buffer: data.recycle }, [data.recycle]);
+    }
     if (Number.isFinite(data.ms)) this.pendingFrames = Math.max(0, this.pendingFrames - 1);
     if (data.epoch !== this.epoch || this.muted || !this.active) { this.flushASR(); return; }
     this.metrics.peak('asr_wasm_bytes', data.bytes);
@@ -293,6 +362,7 @@ export class Duplex {
       this.dropDecision('TRANSCRIPT_CHANGED');
       this.closeReaction('TRANSCRIPT_CHANGED');
       this.lastDecision = null;
+      this.checkedPauseBucket = -1;
       if (this.reply && !this.reply.approved && this.reply.match !== normalized(this.transcript.text)) {
         if (this.reply.validation?.match === normalized(this.transcript.text)) {
           this.reply.validation.revision = this.transcript.revision;
@@ -304,6 +374,7 @@ export class Duplex {
         this.inputTiming.eou = now;
         this.eou = { p: event.p, at: now };
         this.checkedRevision = null;
+        this.checkedPauseBucket = -1;
         this.metrics.event('eou', String(event.p.toFixed(2)));
         if (this.pauseAt !== null) this.metrics.record('eou_from_vad_ms', now - this.pauseAt);
       }
@@ -315,7 +386,7 @@ export class Duplex {
       this.classify(state);
     }
     this.flushASR();
-    if (changed || data.events.length) this.update();
+    if (changed || this.transcript.displayChanged || data.events.length) this.update();
   }
 
   state(now = performance.now()) {
@@ -348,11 +419,15 @@ export class Duplex {
       void this.verifySpeculation(this.reply);
     }
     const predictive = ['C', 'D', 'E'].includes(this.experiment) && this.turnQuestions !== LEGACY_TURN_QUESTIONS;
+    const pauseBucket = state.speech_active ? 0 : (state.pause_ms >= pace.localPause ? 2 : 1);
+    const alreadyChecked = this.checkedRevision === state.transcript_revision &&
+      (state.speech_active || this.checkedPauseBucket >= pauseBucket);
     if (this.semantic && !this.decisionAbort && now - this.decisionAt >= pace.interval &&
         (!state.speech_active && state.pause_ms >= pace.minPause || state.speech_active && state.transcript_stable_ms >= 150 &&
           state.speech_duration_ms >= (predictive || this.extended ? 1800 : 3500)) &&
-        this.checkedRevision !== state.transcript_revision) {
+        !alreadyChecked) {
       this.checkedRevision = state.transcript_revision;
+      this.checkedPauseBucket = pauseBucket;
       const early = predictive && state.speech_active && this.speculatedTurn !== state.user_turn_id;
       if (this.experiment !== 'A' && !state.speech_active && state.transcript_stable_ms >= 120) this.startSpeculation('parallel_decision');
       void this.request(state, early ? this.predictQuestions : this.turnQuestions);
@@ -444,10 +519,13 @@ export class Duplex {
       this.lastDecision = { ...result, requestId, at: receivedAt, trace };
       this.metrics.event('decisions', result.answers.next_action?.choice ?? result.answers.interruption_type?.choice ?? 'turn signals');
       const readiness = result.answers.speculation_ready?.noul;
-      const pressured = (this.pendingFrames + this.asrBacklog.length) * ASR_FRAME_MS > this.metrics.session.asr_queue_ms * .45;
+      const queuedFrames = this.pendingFrames + this.asrBacklog.length;
+      const pressured = queuedFrames * ASR_FRAME_MS > this.metrics.session.asr_queue_ms * .45;
       if (questions === this.predictQuestions && readiness >= (this.profile === 'F' && pressured ? .88 : .78)) {
-        this.startSpeculation('jev_prediction', this.experiment === 'E' && readiness >= .90 &&
-          (this.profile !== 'F' || (!pressured && state.transcript_stable_ms >= 220)));
+        // Keep speculative LLM streaming light; only prefetch TTS WASM when ASR queue is clear.
+        const allowTtsPrefetch = this.experiment === 'E' && readiness >= .90 && queuedFrames <= 3 &&
+          (this.profile !== 'F' || (!pressured && state.transcript_stable_ms >= 220));
+        this.startSpeculation('jev_prediction', allowTtsPrefetch);
       }
       if (questions === this.overlapQuestions && this.overlap) {
         const answer = result.answers.interruption_type;
@@ -559,13 +637,18 @@ export class Duplex {
     if (type === 'echo') this.metrics.count('echo_recovered');
     this.latestAction = type === 'interruption' ? 'Користувач перебив відповідь' : 'Продовжуємо відтворення';
     this.metrics.event('interruption', type);
+    this.setOutputGain(1, 14);
     if (type === 'interruption') this.cancelReply(this.latestAction);
     else {
-      this.resetInput();
+      if (!this.speaking) this.resetInput();
       if (this.reply?.approved) this.output.resume();
       this.outputState = this.reply?.approved ? 'speaking' : 'silent';
+      this.syncAssistantActive();
     }
-    if (tail && type === 'interruption') this.outputState = 'silent';
+    if (tail && type === 'interruption') {
+      this.outputState = 'silent';
+      this.syncAssistantActive();
+    }
   }
 
   resetInput(reason = 'TURN_RESET') {
@@ -574,11 +657,18 @@ export class Duplex {
     this.backchannels?.reject(reason);
     if (this.asrBacklog.length) {
       this.metrics.count('asr_reset_pending_speech_ms', this.asrBacklog.filter(frame => frame.speech).length * ASR_FRAME_MS);
+      for (const frame of this.asrBacklog) {
+        if (frame.type === 'pcm-ring') this.pendingRingSkips++;
+        else if (frame.pcm?.buffer instanceof ArrayBuffer) {
+          this.capture?.port.postMessage({ type: 'recycle', buffer: frame.pcm.buffer }, [frame.pcm.buffer]);
+        }
+      }
       this.asrBacklog.length = 0;
     }
     this.transcript.next();
     this.worker?.postMessage({ type: 'reset', epoch: ++this.epoch });
     this.eou = this.pauseAt = this.utteranceStart = this.checkedRevision = this.lastDecision = null;
+    this.checkedPauseBucket = -1;
     this.inputTiming = {};
   }
 
@@ -675,8 +765,9 @@ export class Duplex {
   synthesis(reply) {
     const input = this.deltas(reply);
     const deltas = this.settings.pace === 'responsive' ? shortOpening(input) : input;
+    const onFirstAudioStage = (stage, at) => this.metrics.mark(reply.trace, stage, at);
     const chunks = this.extended ? labeledPhrases(this.tts, deltas, this.settings, reply.abort.signal, (chunk, ready, received) => {
-      reply.synthesizedText = [reply.synthesizedText, chunk.text].filter(Boolean).join(' ');
+      if (chunk.text) reply.synthesizedText = [reply.synthesizedText, chunk.text].filter(Boolean).join(' ');
       const started = chunk.synthesisStartEpochMs - performance.timeOrigin;
       this.metrics.record('tts_worker_wait_ms', started - ready);
       if (reply.cancelledAt) this.metrics.record('tts_obsolete_worker_ms', received - reply.cancelledAt);
@@ -686,9 +777,8 @@ export class Duplex {
         this.metrics.mark(reply.trace, 'wasm_end', started + chunk.synthesisMs);
         this.metrics.mark(reply.trace, 'first_pcm', received);
       }
-    }) : this.tts.synthesizeStream(deltas, {
-      ...voiceOptions(this.settings), signal: reply.abort.signal,
-      onFirstAudioStage: (stage, at) => this.metrics.mark(reply.trace, stage, at),
+    }, onFirstAudioStage) : this.tts.synthesizeStream(deltas, {
+      ...voiceOptions(this.settings), signal: reply.abort.signal, onFirstAudioStage,
     });
     return (async function* () {
       reply.ttsStreamOpen = true;
@@ -727,6 +817,7 @@ export class Duplex {
           reply.started = true;
           if (this.replay) reply.trace.generated_text = reply.text;
           this.outputState = 'speaking';
+          this.syncAssistantActive();
           this.metrics.record('tts_ttfa_ms', chunk.ttfaMs);
           this.metrics.record('turn_to_playback_schedule_ms', at - approvedAt);
           if (reply.firstChunkAt < approvedAt) this.metrics.count('prefetch_ready_at_turn');
@@ -759,6 +850,8 @@ export class Duplex {
         if (!this.echoEnabled) this.overlap = null;
         this.outputState = 'silent';
         this.generationState = 'idle';
+        this.setOutputGain(1, 14);
+        this.syncAssistantActive();
       }
       this.update();
     }
@@ -784,6 +877,7 @@ export class Duplex {
     }
     this.metrics.step(trace, 'permitted', null, allowedAt);
     this.outputState = 'backchannel';
+    this.syncAssistantActive();
     this.latestAction = result.reason;
     this.cues.push({ ...cue, time: requestedAt });
     this.metrics.event('backchannel', result.action);
@@ -819,13 +913,25 @@ export class Duplex {
     this.cueAbort = null;
     this.preface = this.activeCueOverlap = false;
     this.gate?.port.postMessage({ cueOverlap: false });
-    if (this.outputState === 'backchannel') this.outputState = 'silent';
+    if (this.outputState === 'backchannel') {
+      this.outputState = 'silent';
+      this.syncAssistantActive();
+    }
   }
 
   cancelReply(reason, code = 'PLAYBACK_INTERRUPTED') {
     const reply = this.reply;
     if (!reply) return;
     const stopped = performance.now();
+    if (reply.approved && this.extended && typeof this.output?.currentProgress === 'function') {
+      const progress = this.output.currentProgress();
+      if (progress?.chunk?.text) {
+        const partial = playedPrefix(progress.chunk.text, progress.fraction);
+        if (partial && !(reply.estimatedPlayedText ?? '').endsWith(partial)) {
+          reply.estimatedPlayedText = [reply.estimatedPlayedText, partial].filter(Boolean).join(' ');
+        }
+      }
+    }
     if (reply.approved && this.replay) this.recordReplayText(reply);
     if (reply.approved && this.extended && reply.estimatedPlayedText) {
       this.lastSpoken = reply.estimatedPlayedText;
@@ -833,6 +939,7 @@ export class Duplex {
       this.metrics.count('interrupted_replies_with_played_prefix');
     }
     if (reply.approved) this.output.stop();
+    this.setOutputGain(1, 14);
     if (reply.started) this.metrics.record('playback_stop_command_ms', performance.now() - stopped);
     const discarded = reply.speculative && !reply.approved;
     this.metrics.count(discarded ? 'speculative_discarded' : 'reply_cancelled');
@@ -855,6 +962,7 @@ export class Duplex {
     }
     this.generationState = 'cancelled';
     if (reply.approved) this.outputState = 'interrupted';
+    this.syncAssistantActive();
   }
 
   recordReplayText(reply) {
@@ -866,6 +974,7 @@ export class Duplex {
   remember(role, content) {
     this.history.push({ role, content });
     if (this.history.length > 24) this.history.splice(0, this.history.length - 24);
+    this.historyVersion++;
   }
 
   toggleMute() {
@@ -891,6 +1000,7 @@ export class Duplex {
   clear() {
     this.interrupt('HISTORY_CLEARED');
     this.history.length = 0;
+    this.historyVersion++;
     this.lastSpoken = '';
     this.resetInput();
     if (this.replay) {
@@ -910,6 +1020,7 @@ export class Duplex {
     this.dropDecision('SESSION_ENDED');
     this.closeReaction('SESSION_ENDED');
     this.capture?.port.close();
+    this.captureSink?.disconnect();
     this.mix?.disconnect();
     this.cueMix?.disconnect();
     this.media?.getTracks().forEach(track => track.stop());

@@ -239,12 +239,6 @@ export class Runtime {
         }
         const loadMeta = { fromCache: false, cacheCommit: Promise.resolve(false) };
         this.#model = await streamModel(this.#wasm, source, onProgress, signal, loadMeta);
-        try {
-            this.#setMode("float");
-        } catch (error) {
-            this.#releaseModel();
-            throw error;
-        }
         const sampleRate = typeof this.#wasm.tinytts_model_sample_rate === "function"
             ? (this.#wasm.tinytts_model_sample_rate(this.#model) >>> 0)
             : 44100;
@@ -252,6 +246,15 @@ export class Runtime {
             ? Boolean(this.#wasm.tinytts_model_supports_w4a8(this.#model))
             : true;
         const supportedModes = supportsW4a8 ? ["float", "w4a8-asym", "w4a8-sym"] : ["float"];
+        const initialMode = config?.initialMode && supportedModes.includes(config.initialMode)
+            ? config.initialMode
+            : "float";
+        try {
+            this.#setMode(initialMode);
+        } catch (error) {
+            this.#releaseModel();
+            throw error;
+        }
         this.#capabilities = {
             sampleRate: sampleRate || 44100,
             supportedModes,

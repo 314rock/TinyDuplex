@@ -71,11 +71,13 @@ export class Transcript {
   committed = '';
   draft = '';
   changedAt = 0;
+  displayChanged = false;
 
   get text() { return [this.committed, this.draft].filter(Boolean).join(' '); }
 
   apply(events, now) {
     const before = this.text;
+    const beforeNorm = normalized(before);
     for (const event of events) {
       if (event.type === 'commit') {
         this.committed = [this.committed, words(event.words)].filter(Boolean).join(' ').slice(-2400);
@@ -83,11 +85,15 @@ export class Transcript {
       }
       if (event.type === 'partial') this.draft = [words(event.open), words(event.tail)].filter(Boolean).join(' ').slice(-2400);
     }
-    if (before !== this.text) {
+    const after = this.text;
+    const afterNorm = normalized(after);
+    this.displayChanged = before !== after;
+    const semanticChanged = beforeNorm !== afterNorm;
+    if (semanticChanged) {
       this.changedAt = now;
       this.revision++;
     }
-    return before !== this.text;
+    return semanticChanged;
   }
 
   next() {
@@ -95,6 +101,7 @@ export class Transcript {
     this.revision++;
     this.committed = this.draft = '';
     this.changedAt = 0;
+    this.displayChanged = false;
   }
 }
 

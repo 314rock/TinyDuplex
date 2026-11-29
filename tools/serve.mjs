@@ -24,7 +24,9 @@ const server = createServer(async (request, response) => {
     const info = await stat(file);
     if (!info.isFile()) { response.writeHead(404).end(); return; }
     response.writeHead(200, { 'Content-Type': types[extname(file)] ?? 'application/octet-stream',
-      'Content-Length': info.size, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-cache' });
+      'Content-Length': info.size, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-cache',
+      'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Embedder-Policy': 'credentialless',
+      'Cross-Origin-Resource-Policy': 'same-origin' });
     if (request.method === 'HEAD') response.end();
     else createReadStream(file).on('error', () => response.destroy()).pipe(response);
   } catch { response.writeHead(404).end(); }

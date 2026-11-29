@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFile } from 'node:fs/promises';
+import { AudioRingView, createAudioRing, Resampler16k, SpeechVad } from '../src/dsp.mjs';
 import { EchoGuard } from '../src/echo-guard.mjs';
 import { BackchannelController } from '../src/backchannels.mjs';
+import { labeledPhrases, Output, playedPrefix } from '../src/audio.mjs';
 import { Duplex } from '../src/duplex.mjs';
 import { overlapType } from '../src/conversation.mjs';
 import { Metrics } from '../src/metrics.mjs';
@@ -109,3 +111,198 @@ test('Ten Ukrainian voices each have 26 opt-in reaction clips with correct PCM d
     }
   }
 });
+
+test('Resampler16k provides >50 dB anti-aliasing on 48 kHz and accurate 44.1 kHz polyphase decimation', () => {
+  const pass = new Resampler16k(48000, 16000);
+  const stop = new Resampler16k(48000, 16000);
+  const outPass = new Float32Array(2000), outStop = new Float32Array(2000);
+  let nPass = 0, nStop = 0;
+  for (let i = 0; i < 4800; i++) {
+    nPass = pass.pushSample(Math.sin(2 * Math.PI * 1000 * i / 48000), outPass, nPass);
+    nStop = stop.pushSample(Math.sin(2 * Math.PI * 12000 * i / 48000), outStop, nStop);
+  }
+  assert.equal(nPass, 1600);
+  const rms = (arr, from, to) => Math.sqrt(arr.subarray(from, to).reduce((s, v) => s + v * v, 0) / (to - from));
+  const stopDb = 20 * Math.log10(rms(outStop, 100, nStop) / rms(outPass, 100, nPass));
+  assert.ok(stopDb < -50, `Expected <-50 dB stopband attenuation, got ${stopDb.toFixed(1)} dB`);
+
+  const frac = new Resampler16k(44100, 16000);
+  const outFrac = new Float32Array(2000);
+  let nFrac = 0;
+  for (let i = 0; i < 4410; i++) {
+    nFrac = frac.pushSample(Math.sin(2 * Math.PI * 1000 * i / 44100), outFrac, nFrac);
+  }
+  assert.ok(Math.abs(nFrac - 1600) <= 1, `Expected ~1600 samples from 4410 @ 44.1 kHz, got ${nFrac}`);
+  assert.ok(Math.abs(rms(outFrac, 100, nFrac) - Math.SQRT1_2) < 0.03);
+});
+
+test('SpeechVad detects Ukrainian speech while rejecting 90 Hz thumps, clicks and stationary fan hum', async () => {
+  const raw = await readFile(new URL('../audio/duplex/uk_M1_gentle_reassurance_01.wav', import.meta.url));
+  const sr = raw.readUInt32LE(24);
+  const i16 = new Int16Array(raw.buffer, raw.byteOffset + 44, (raw.length - 44) / 2);
+  const resampler = new Resampler16k(sr, 16000);
+  const speech = new Float32Array(Math.ceil(i16.length * 16000 / sr) + 16);
+  let n = 0;
+  for (let i = 0; i < i16.length; i++) n = resampler.pushSample(i16[i] / 32768, speech, n);
+
+  const countActive = (signal, from = 0) => {
+    const vad = new SpeechVad({ sampleRate: 16000, threshold: 0.012 });
+    let active = 0;
+    for (let i = 0; i < signal.length; i++) {
+      const r = vad.push(signal[i], i / 16000);
+      if (r && r.active && i >= from) active++;
+    }
+    return active;
+  };
+  assert.ok(countActive(speech.subarray(0, n)) >= 20, 'Expected real Ukrainian speech to trigger VAD');
+
+  const thump = new Float32Array(16000);
+  for (let i = 3200; i < 6400; i++) thump[i] = 0.08 * Math.sin(2 * Math.PI * 90 * i / 16000);
+  assert.equal(countActive(thump), 0, 'Expected 90 Hz desk thump to be rejected');
+
+  const click = new Float32Array(16000);
+  for (let i = 4000; i < 4020; i++) click[i] = 0.25 * Math.exp(-(i - 4000) / 5);
+  assert.equal(countActive(click), 0, 'Expected sharp keyboard click to be rejected');
+
+  const fan = new Float32Array(32000);
+  let seed = 1, lp = 0;
+  for (let i = 0; i < fan.length; i++) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    lp = lp * 0.92 + ((seed / 2 ** 32) - 0.5) * 0.06;
+    fan[i] = lp;
+  }
+  assert.equal(countActive(fan, 16000), 0, 'Expected stationary fan hum to adapt out within 1 s');
+});
+
+test('EchoGuard detects nonlinear reverberant room echo while separating double-talk', async () => {
+  const load = async file => {
+    const b = await readFile(new URL(file, import.meta.url));
+    const sr = b.readUInt32LE(24);
+    const i16 = new Int16Array(b.buffer, b.byteOffset + 44, (b.length - 44) / 2);
+    return { sr, f: Float32Array.from(i16, s => s / 32768) };
+  };
+  const a = await load('../audio/duplex/uk_M1_gentle_reassurance_01.wav');
+  const b = await load('../audio/duplex/uk_F1_soft_understanding_01.wav');
+  const N = Math.round(a.sr * 1.8);
+  const ref = new Float32Array(N), user = new Float32Array(N), rir = new Float32Array(N);
+  for (let i = 0; i < N; i++) { ref[i] = a.f[i % a.f.length]; user[i] = b.f[i % b.f.length]; }
+  const delay = Math.round(a.sr * 0.11);
+  let hp = 0;
+  const alpha = 1 - Math.exp(-2 * Math.PI * 350 / a.sr);
+  for (let i = delay + 900; i < N; i++) {
+    const raw = -0.55 * ref[i - delay] + 0.25 * ref[i - delay - 240] - 0.14 * ref[i - delay - 600];
+    hp += alpha * (raw - hp);
+    rir[i] = Math.tanh((raw - hp) * 1.6) * 0.55;
+  }
+  const egEcho = new EchoGuard(a.sr), egDT = new EchoGuard(a.sr), egUser = new EchoGuard(a.sr);
+  let echoHits = 0, dtHits = 0, dtTotal = 0, falseEcho = 0;
+  for (let i = 0; i < N; i++) {
+    const e1 = egEcho.push(rir[i], ref[i]);
+    const e2 = egDT.push(rir[i] + user[i] * 0.85, ref[i]);
+    const e3 = egUser.push(user[i] * 0.85, ref[i]);
+    if (i > delay + a.sr * 0.2 && e1) {
+      if (e1.score >= 0.85 && !e1.doubleTalk) echoHits++;
+      dtTotal++;
+      if (e2.doubleTalk || e2.score < 0.85) dtHits++;
+      if (e3.score >= 0.85) falseEcho++;
+    }
+  }
+  assert.ok(echoHits >= 12, `Expected nonlinear reverberant echo detections, got ${echoHits}`);
+  assert.ok(dtHits / dtTotal >= 0.9, `Expected >=90% double-talk separation, got ${dtHits}/${dtTotal}`);
+  assert.equal(falseEcho, 0, 'Expected zero false echo triggers on unrelated speech');
+});
+
+test('AudioRingView preserves exact FIFO samples across wrap-around', () => {
+  const { sab, capacity } = createAudioRing(2048);
+  const ring = new AudioRingView(sab, capacity);
+  const out = new Float32Array(640);
+  for (let block = 0; block < 10; block++) {
+    const src = Float32Array.from({ length: 640 }, (_, i) => block * 1000 + i);
+    assert.equal(ring.writeBlock(src, true), true);
+    assert.equal(ring.readBlock(out), true);
+    assert.deepEqual(out, src);
+  }
+  assert.equal(ring.availableRead(), 0);
+});
+
+test('Output prefetches next phrase while playing and preserves partial played prefix on interruption', async () => {
+  assert.equal(playedPrefix('Перше слово друге третє четверте', 0.5), 'Перше слово друге');
+  assert.equal(playedPrefix('Коротке речення.', 0.05), '');
+  assert.equal(playedPrefix('Коротке речення.', 0.95), 'Коротке речення.');
+
+  let synthStarted = 0;
+  let finishChunk0;
+  const sdk = {
+    async synthesize(text) {
+      synthStarted++;
+      return { pcm: new Float32Array(1600), sampleRate: 16000, duration: 0.5, synthesisMs: 10, synthesisStartEpochMs: performance.timeOrigin + performance.now() };
+    },
+  };
+  const context = {
+    currentTime: 0,
+    createBuffer: () => ({ duration: 0.5, getChannelData: () => new Float32Array(1600) }),
+    createBufferSource() {
+      return { connect() {}, disconnect() {}, start() { finishChunk0 = () => this.onended?.(); }, stop() {} };
+    },
+  };
+  const output = new Output(context, {});
+  const abort = new AbortController();
+  const stream = labeledPhrases(sdk, ['Перша фраза. ', 'Друга фраза.'], { language: 'uk', voice: 'M1' }, abort.signal, () => {});
+  let firstScheduled;
+  const scheduled = new Promise(resolve => { firstScheduled = resolve; });
+  const playing = output.play(stream, { signal: abort.signal, onScheduled: () => firstScheduled?.() });
+  await scheduled;
+  // Give prefetch microtask loop a tick to pull phrase 2 while phrase 1 is still active.
+  await new Promise(resolve => setTimeout(resolve, 15));
+  assert.equal(synthStarted, 2, 'Expected phrase 2 to be synthesized while phrase 1 is still playing');
+  context.currentTime = 0.25;
+  assert.equal(output.currentProgress().fraction, 0.5);
+  abort.abort();
+  await assert.rejects(playing, { name: 'AbortError' });
+});
+
+test('Punctuation revision does not abort Decisions and prolonged pause re-queries Jev at localPause', async () => {
+  const fetchOriginal = globalThis.fetch;
+  let decisionCalls = 0;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('v1/chat/completions')) {
+      return new Response('data: {"choices":[{"delta":{"content":"Привіт!"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+        { headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    decisionCalls++;
+    return Response.json({ answers: {
+      turn_complete: { type: 'noul', noul: decisionCalls === 1 ? 0.3 : 0.9 },
+      take_turn: { type: 'noul', noul: decisionCalls === 1 ? 0.2 : 0.9 },
+      backchannel_appropriate: { type: 'noul', noul: 0.1 },
+      backchannel_upcoming: { type: 'noul', noul: 0.1 },
+      sensitive_context: { type: 'noul', noul: 0.02 },
+      backchannel_type: { type: 'choice', choice: 'neutral_mhm', probabilities: {
+        neutral_mhm: 0.4, attentive_uhu: 0.1, acknowledgment: 0.1, soft_understanding: 0.1,
+        active_listening: 0.1, invite_continue: 0.1, gentle_reassurance: 0.1,
+      } },
+    } });
+  };
+  try {
+    const engine = new Duplex({ key: 'test-key', mode: 'D', duplexProfile: 'F', pace: 'responsive', eou: 0.62 }, { update() {} });
+    const t0 = performance.now();
+    engine.asr({ epoch: engine.epoch, events: [{ type: 'partial', open: [{ text: 'Привіт' }] }] });
+    const rev1 = engine.transcript.revision;
+    engine.asr({ epoch: engine.epoch, events: [{ type: 'partial', open: [{ text: 'Привіт.' }] }] });
+    assert.equal(engine.transcript.revision, rev1, 'Punctuation-only revision must not bump semantic revision');
+
+    engine.speaking = false;
+    engine.pauseAt = t0 - 320;
+    engine.transcript.changedAt = t0 - 300;
+    engine.tick();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(decisionCalls, 1, 'Expected first Jev query at minPause');
+
+    // Simulate silence growing past localPause (780 ms in responsive) and interval (650 ms):
+    engine.pauseAt = performance.now() - 820;
+    engine.decisionAt = performance.now() - 700;
+    engine.tick();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(decisionCalls, 2, 'Expected second Jev query at localPause instead of freezing until maxPause');
+  } finally { globalThis.fetch = fetchOriginal; }
+});
+
