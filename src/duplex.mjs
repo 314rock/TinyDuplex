@@ -54,7 +54,7 @@ export class Duplex {
     this.historyVersion = 0;
     this.epoch = 1;
     this.pendingFrames = 0;
-    this.pendingRingSkips = 0;
+    this.lastRingEnd = null;
     this.asrBacklog = [];
     this.sequence = 0;
     this.decisionAt = -Infinity;
@@ -192,11 +192,14 @@ export class Duplex {
   captureEvent(data) {
     if (!this.active) return;
     if (data.type === 'pcm') this.capture.port.postMessage('credit');
+    if (data.type === 'pcm-ring' && Number.isInteger(data.ringPos)) {
+      this.lastRingEnd = (data.ringPos + 640) | 0;
+    }
     if (this.muted) {
       if (data.type === 'pcm' && data.pcm?.buffer instanceof ArrayBuffer) {
         this.capture?.port.postMessage({ type: 'recycle', buffer: data.pcm.buffer }, [data.pcm.buffer]);
-      } else if (data.type === 'pcm-ring') {
-        this.pendingRingSkips++;
+      } else if (data.type === 'pcm-ring' && this.lastRingEnd !== null) {
+        this.worker?.postMessage({ type: 'ring-advance', to: this.lastRingEnd });
       }
       return;
     }
@@ -225,21 +228,10 @@ export class Duplex {
     }
     const slots = this.pendingFrames + this.asrBacklog.length;
     if (slots * ASR_FRAME_MS >= this.metrics.session.asr_queue_ms) {
-      if (data.type === 'pcm-ring') {
-        // Strict FIFO eviction on SharedArrayBuffer ring keeps read pointer synchronized.
-        if (this.asrBacklog.length) {
-          this.dropFrame(this.asrBacklog.shift());
-          this.pendingRingSkips++;
-        } else {
-          this.dropFrame(data);
-          this.pendingRingSkips++;
-          return;
-        }
-      } else {
-        const spare = this.echoEnabled && data.speech ? this.asrBacklog.findIndex(frame => !frame.speech) : -1;
-        if (spare < 0) { this.dropFrame(data); return; }
-        this.dropFrame(this.asrBacklog.splice(spare, 1)[0]);
-      }
+      // Unified speech-priority eviction for both MessagePort PCM and random-access SAB ring slots.
+      const spare = this.echoEnabled && data.speech ? this.asrBacklog.findIndex(frame => !frame.speech) : -1;
+      if (spare < 0) { this.dropFrame(data); return; }
+      this.dropFrame(this.asrBacklog.splice(spare, 1)[0]);
     }
     data.queuedAt = performance.timeOrigin + performance.now();
     if (this.echoEnabled || data.type === 'pcm-ring') {
@@ -257,6 +249,8 @@ export class Duplex {
     if (this.reply?.ttsStreamOpen) this.metrics.count('asr_dropped_while_tts_stream_open');
     if (data.type === 'pcm' && data.pcm?.buffer instanceof ArrayBuffer) {
       this.capture?.port.postMessage({ type: 'recycle', buffer: data.pcm.buffer }, [data.pcm.buffer]);
+    } else if (data.type === 'pcm-ring' && Number.isInteger(data.ringPos) && !this.asrBacklog.length && this.pendingFrames === 0) {
+      this.worker?.postMessage({ type: 'ring-advance', to: (data.ringPos + 640) | 0 });
     }
   }
 
@@ -275,10 +269,8 @@ export class Duplex {
       this.asrSequence = data.sequence;
     }
     if (data.type === 'pcm-ring') {
-      const skipBefore = this.pendingRingSkips;
-      this.pendingRingSkips = 0;
-      this.worker.postMessage({ type: 'pcm-ring', at: data.at, sequence: data.sequence, epoch: this.epoch,
-        speech: data.speech, sentAt: data.queuedAt, skipBefore });
+      this.worker.postMessage({ type: 'pcm-ring', ringPos: data.ringPos, at: data.at, sequence: data.sequence,
+        epoch: this.epoch, speech: data.speech, sentAt: data.queuedAt });
     } else {
       this.worker.postMessage({ type: 'pcm', pcm: data.pcm, at: data.at, sequence: data.sequence, epoch: this.epoch,
         speech: data.speech, sentAt: data.queuedAt }, [data.pcm.buffer]);
@@ -658,15 +650,15 @@ export class Duplex {
     if (this.asrBacklog.length) {
       this.metrics.count('asr_reset_pending_speech_ms', this.asrBacklog.filter(frame => frame.speech).length * ASR_FRAME_MS);
       for (const frame of this.asrBacklog) {
-        if (frame.type === 'pcm-ring') this.pendingRingSkips++;
-        else if (frame.pcm?.buffer instanceof ArrayBuffer) {
+        if (frame.type !== 'pcm-ring' && frame.pcm?.buffer instanceof ArrayBuffer) {
           this.capture?.port.postMessage({ type: 'recycle', buffer: frame.pcm.buffer }, [frame.pcm.buffer]);
         }
       }
       this.asrBacklog.length = 0;
     }
     this.transcript.next();
-    this.worker?.postMessage({ type: 'reset', epoch: ++this.epoch });
+    this.worker?.postMessage({ type: 'reset', epoch: ++this.epoch,
+      ...(this.lastRingEnd !== null && { advanceTo: this.lastRingEnd }) });
     this.eou = this.pauseAt = this.utteranceStart = this.checkedRevision = this.lastDecision = null;
     this.checkedPauseBucket = -1;
     this.inputTiming = {};

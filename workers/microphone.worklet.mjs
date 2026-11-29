@@ -42,7 +42,7 @@ class DuplexMicrophone extends AudioWorkletProcessor {
         this.echoAtGate = false;
         this.resampler.reset();
         this.vad.reset();
-        this.ring?.clear();
+        // Strict SPSC: producer never mutates RING_CTRL_READ; consumer advances via ringPos.
       } else if (data && typeof data === 'object') {
         if (data.type === 'recycle' && data.buffer instanceof ArrayBuffer && data.buffer.byteLength === BLOCK_SAMPLES * 4) {
           if (this.pool.length < 16) this.pool.push(new Float32Array(data.buffer));
@@ -100,11 +100,11 @@ class DuplexMicrophone extends AudioWorkletProcessor {
         if (this.offset === BLOCK_SAMPLES) {
           this.sequence++;
           if (this.ring) {
-            // Zero-copy lock-free SAB write directly for ASR Worker; main thread gets tiny metadata only.
-            const ok = this.ring.writeBlock(this.block, this.blockSpeech);
-            if (ok) {
+            // Zero-copy lock-free SAB write directly for ASR Worker; main thread gets tiny metadata + exact ringPos.
+            const ringPos = this.ring.writeBlock(this.block, this.blockSpeech);
+            if (ringPos !== -1) {
               this.port.postMessage({
-                type: 'pcm-ring', at, sequence: this.sequence, speech: this.blockSpeech,
+                type: 'pcm-ring', ringPos, at, sequence: this.sequence, speech: this.blockSpeech,
                 sampleClock: this.sampleClock16k, dropped: this.dropped, droppedSpeech: this.droppedSpeech,
               });
               this.dropped = this.droppedSpeech = 0;

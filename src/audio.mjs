@@ -166,6 +166,7 @@ export class Output {
     this.id = 0;
     this.paused = false;
     this.activePlayback = null;
+    this.wakePlay = null;
   }
 
   currentProgress() {
@@ -186,6 +187,7 @@ export class Output {
     this.id++;
     this.interruptSource?.(true);
     this.resumeWaiter?.();
+    this.wakePlay?.();
     this.paused = false;
     this.activePlayback = null;
   }
@@ -215,13 +217,6 @@ export class Output {
     const id = this.id;
     let previousEnd = null;
     let nextStartTime = 0;
-    const abort = () => {
-      if (id !== this.id) return;
-      this.stop();
-      wakeConsumer?.(); wakeConsumer = null;
-      wakeProducer?.(); wakeProducer = null;
-    };
-    signal.addEventListener('abort', abort, { once: true });
 
     // Background eager prefetch pulls up to 2 chunks ahead while current audio plays.
     const getIter = chunks[Symbol.asyncIterator] ?? chunks[Symbol.iterator];
@@ -231,6 +226,19 @@ export class Output {
     let producerError = null;
     let wakeConsumer = null;
     let wakeProducer = null;
+
+    const wakeAll = () => {
+      wakeConsumer?.(); wakeConsumer = null;
+      wakeProducer?.(); wakeProducer = null;
+      this.resumeWaiter?.();
+    };
+    this.wakePlay = wakeAll;
+
+    const abort = () => {
+      if (id === this.id) this.stop();
+      wakeAll();
+    };
+    signal.addEventListener('abort', abort, { once: true });
 
     const prefetch = (async () => {
       try {
@@ -377,8 +385,8 @@ export class Output {
       }
     } finally {
       signal.removeEventListener('abort', abort);
-      wakeProducer?.(); wakeProducer = null;
-      wakeConsumer?.(); wakeConsumer = null;
+      if (this.wakePlay === wakeAll) this.wakePlay = null;
+      wakeAll();
       this.activePlayback = null;
       if (id === this.id) this.stop();
       void iterator.return?.().catch?.(() => {});

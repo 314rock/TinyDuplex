@@ -416,6 +416,10 @@ export class AudioRingView {
     return (w - r) >>> 0;
   }
 
+  /**
+   * Write one block to the ring. Returns the monotonic start sample index (ringPos >= 0)
+   * on success, or -1 if the ring is full. Strict SPSC: producer only writes RING_CTRL_WRITE.
+   */
   writeBlock(block, speech = false) {
     const n = block.length;
     const w = Atomics.load(this.ctrl, RING_CTRL_WRITE);
@@ -424,7 +428,7 @@ export class AudioRingView {
     if (used + n > this.capacity) {
       Atomics.add(this.ctrl, RING_CTRL_DROPPED, 1);
       if (speech) Atomics.add(this.ctrl, RING_CTRL_DROPPED_SPEECH, 1);
-      return false;
+      return -1;
     }
     const mask = this.mask;
     const start = w & mask;
@@ -437,16 +441,21 @@ export class AudioRingView {
     }
     Atomics.store(this.ctrl, RING_CTRL_WRITE, (w + n) | 0);
     Atomics.notify(this.ctrl, RING_CTRL_WRITE, 1);
-    return true;
+    return w;
   }
 
-  readBlock(dest) {
+  /**
+   * Consumer-only random-access read at an exact monotonic ringPos (in chronological order).
+   * Automatically advances RING_CTRL_READ past any evicted quiet slots before ringPos.
+   */
+  readBlockAt(ringPos, dest) {
     const n = dest.length;
     const w = Atomics.load(this.ctrl, RING_CTRL_WRITE);
     const r = Atomics.load(this.ctrl, RING_CTRL_READ);
-    if (((w - r) >>> 0) < n) return false;
+    const end = (ringPos + n) | 0;
+    if (((ringPos - r) | 0) < 0 || ((w - end) | 0) < 0) return false;
     const mask = this.mask;
-    const start = r & mask;
+    const start = ringPos & mask;
     if (start + n <= this.capacity) {
       dest.set(this.pcm.subarray(start, start + n));
     } else {
@@ -454,8 +463,27 @@ export class AudioRingView {
       dest.set(this.pcm.subarray(start), 0);
       dest.set(this.pcm.subarray(0, n - first), first);
     }
-    Atomics.store(this.ctrl, RING_CTRL_READ, (r + n) | 0);
+    Atomics.store(this.ctrl, RING_CTRL_READ, end);
     return true;
+  }
+
+  /**
+   * Consumer-only sequential read (backward-compatible helper).
+   */
+  readBlock(dest) {
+    const r = Atomics.load(this.ctrl, RING_CTRL_READ);
+    return this.readBlockAt(r, dest);
+  }
+
+  /**
+   * Consumer-only monotonic advance of RING_CTRL_READ up to targetPos (never past WRITE, never backward).
+   */
+  advanceRead(targetPos) {
+    const r = Atomics.load(this.ctrl, RING_CTRL_READ);
+    const w = Atomics.load(this.ctrl, RING_CTRL_WRITE);
+    if (((targetPos - r) | 0) > 0 && ((w - targetPos) | 0) >= 0) {
+      Atomics.store(this.ctrl, RING_CTRL_READ, targetPos | 0);
+    }
   }
 
   clear() {

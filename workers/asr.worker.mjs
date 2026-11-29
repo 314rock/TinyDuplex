@@ -112,15 +112,18 @@ self.onmessage = async ({ data }) => {
       reset(data.epoch);
       postMessage({ type: 'ready', bytes: wasm.memory.buffer.byteLength, version: wasm.tinyasr_version() });
     } else if (data.type === 'reset') {
+      if (ring && Number.isInteger(data.advanceTo)) ring.advanceRead(data.advanceTo);
       reset(data.epoch, data.finish);
+    } else if (data.type === 'ring-advance') {
+      if (ring && Number.isInteger(data.to)) ring.advanceRead(data.to);
     } else if (data.type === 'pcm' || data.type === 'pcm-ring') {
       const started = performance.now();
       let pcm = data.pcm;
       if (data.type === 'pcm-ring') {
-        if (ring && data.skipBefore > 0) {
-          for (let s = 0; s < data.skipBefore; s++) ring.readBlock(ringScratch);
-        }
-        if (!ring || !ring.readBlock(ringScratch)) {
+        const ok = ring && (Number.isInteger(data.ringPos)
+          ? ring.readBlockAt(data.ringPos, ringScratch)
+          : ring.readBlock(ringScratch));
+        if (!ok) {
           postMessage({ type: 'events', epoch: data.epoch, events: [], at: data.at, sequence: data.sequence,
             ms: performance.now() - started, queueMs: performance.timeOrigin + started - data.sentAt,
             wasmMs: 0, bytes: wasm.memory.buffer.byteLength });

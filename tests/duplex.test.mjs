@@ -212,17 +212,141 @@ test('EchoGuard detects nonlinear reverberant room echo while separating double-
   assert.equal(falseEcho, 0, 'Expected zero false echo triggers on unrelated speech');
 });
 
-test('AudioRingView preserves exact FIFO samples across wrap-around', () => {
+test('AudioRingView preserves exact FIFO samples across wrap-around and supports random-access readBlockAt', () => {
   const { sab, capacity } = createAudioRing(2048);
   const ring = new AudioRingView(sab, capacity);
   const out = new Float32Array(640);
   for (let block = 0; block < 10; block++) {
     const src = Float32Array.from({ length: 640 }, (_, i) => block * 1000 + i);
-    assert.equal(ring.writeBlock(src, true), true);
-    assert.equal(ring.readBlock(out), true);
+    const pos = ring.writeBlock(src, true);
+    assert.ok(pos >= 0);
+    assert.equal(ring.readBlockAt(pos, out), true);
     assert.deepEqual(out, src);
   }
   assert.equal(ring.availableRead(), 0);
+});
+
+test('SAB pcm-ring preserves speech priority on overflow without losing speech PCM', () => {
+  const { sab, capacity } = createAudioRing(65536);
+  const ring = new AudioRingView(sab, capacity);
+  const run = new Duplex({ mode: 'D', duplexProfile: 'F', asrQueueMs: 400 }, { update() {} });
+  const received = [];
+  const scratch = new Float32Array(640);
+  run.worker = {
+    postMessage(msg) {
+      if (msg.type === 'pcm-ring') {
+        assert.equal(ring.readBlockAt(msg.ringPos, scratch), true, `Expected valid ring slot for seq ${msg.sequence}`);
+        received.push({ seq: msg.sequence, speech: msg.speech, tag: scratch[0] });
+      } else if (msg.type === 'ring-advance') {
+        ring.advanceRead(msg.to);
+      }
+    },
+  };
+  run.capture = { port: { postMessage() {} } };
+  run.context = { currentTime: 1 };
+
+  const emit = (sequence, speech) => {
+    const block = new Float32Array(640);
+    block.fill(sequence);
+    const ringPos = ring.writeBlock(block, speech);
+    assert.ok(ringPos >= 0);
+    run.captureEvent({ type: 'pcm-ring', ringPos, at: sequence / 25, sequence, speech });
+  };
+
+  // Fill queue (10 slots = 400 ms): frames 1-2 in-flight, backlog = [3:speech, 4..10:quiet]
+  emit(1, false);
+  emit(2, false);
+  emit(3, true);
+  for (let i = 4; i <= 10; i++) emit(i, false);
+  // Overflow with a new quiet frame (11): MUST drop incoming quiet, NEVER evict speech frame 3!
+  emit(11, false);
+  // Overflow with a new speech frame (12): MUST evict oldest quiet (frame 4), keeping speech frames 3 and 12!
+  emit(12, true);
+
+  assert.equal(run.metrics.counts.asr_dropped_vad_speech, undefined, 'Zero speech frames may be evicted');
+  assert.equal(run.metrics.counts.asr_dropped_vad_quiet, 2);
+
+  for (let i = 0; i < 12; i++) run.asr({ epoch: run.epoch, ms: 0, events: [] });
+  assert.deepEqual(received.map(r => r.seq), [1, 2, 3, 5, 6, 7, 8, 9, 10, 12]);
+  assert.deepEqual(received.map(r => r.tag), [1, 2, 3, 5, 6, 7, 8, 9, 10, 12]);
+  assert.equal(ring.availableRead(), 0);
+});
+
+test('Mute and unmute with SAB ring preserves the very first fresh PCM block', () => {
+  const { sab, capacity } = createAudioRing(65536);
+  const ring = new AudioRingView(sab, capacity);
+  const run = new Duplex({ mode: 'D', duplexProfile: 'F', asrQueueMs: 400 }, { update() {} });
+  const freshRead = [];
+  const scratch = new Float32Array(640);
+  let workerEpoch = run.epoch;
+  run.worker = {
+    postMessage(msg) {
+      if (msg.type === 'reset') {
+        if (Number.isInteger(msg.advanceTo)) ring.advanceRead(msg.advanceTo);
+        workerEpoch = msg.epoch;
+      } else if (msg.type === 'ring-advance') {
+        ring.advanceRead(msg.to);
+      } else if (msg.type === 'pcm-ring') {
+        assert.equal(ring.readBlockAt(msg.ringPos, scratch), true);
+        if (msg.epoch === workerEpoch) freshRead.push({ seq: msg.sequence, tag: scratch[0] });
+      }
+    },
+  };
+  run.capture = { port: { postMessage() {} } };
+  run.media = { getAudioTracks: () => [{ enabled: true }] };
+  run.context = { currentTime: 1 };
+
+  const emit = (sequence, tag, speech = true) => {
+    const block = new Float32Array(640);
+    block.fill(tag);
+    const ringPos = ring.writeBlock(block, speech);
+    assert.ok(ringPos >= 0);
+    run.captureEvent({ type: 'pcm-ring', ringPos, at: sequence / 25, sequence, speech });
+  };
+
+  // Pre-mute frames (1-2 sent, 3-4 queued in backlog)
+  emit(1, 101);
+  emit(2, 102);
+  emit(3, 103);
+  emit(4, 104);
+  // Mute: resets backlog & advances READ to end of frame 4
+  run.toggleMute();
+  // Late in-flight frame written by worklet just before pause arrives while muted
+  emit(5, 105);
+  // Unmute & emit the first fresh PCM block (tag = 999)
+  run.toggleMute();
+  run.pendingFrames = 0;
+  emit(6, 999);
+
+  assert.deepEqual(freshRead.at(-1), { seq: 6, tag: 999 }, 'First fresh block after unmute must not be swallowed');
+  assert.equal(ring.availableRead(), 0);
+});
+
+test('Output.stop() before abort() immediately settles play() waiting on a slow stream', async () => {
+  const context = { currentTime: 0, createBufferSource: () => ({ connect() {}, disconnect() {}, start() {}, stop() {} }) };
+  const output = new Output(context, {});
+
+  // 1. stop() followed by abort() while waiting for first chunk
+  const neverYielding = { [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}) }) };
+  const abort1 = new AbortController();
+  const playing1 = output.play(neverYielding, { signal: abort1.signal });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  output.stop();
+  abort1.abort();
+  await assert.rejects(
+    Promise.race([playing1, new Promise((_, reject) => setTimeout(() => reject(new Error('Output.play hung!')), 150))]),
+    { name: 'AbortError' },
+  );
+
+  // 2. stop() alone (without abort()) must also immediately settle play()
+  const abort2 = new AbortController();
+  const playing2 = output.play(neverYielding, { signal: abort2.signal });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  output.stop();
+  await assert.rejects(
+    Promise.race([playing2, new Promise((_, reject) => setTimeout(() => reject(new Error('Output.play hung on stop()!')), 150))]),
+    { name: 'AbortError' },
+  );
 });
 
 test('Output prefetches next phrase while playing and preserves partial played prefix on interruption', async () => {
