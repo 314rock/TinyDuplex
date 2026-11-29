@@ -70,12 +70,17 @@ self.onmessage = async ({ data }) => {
     } else if (data.type === 'pcm') {
       const started = performance.now();
       let events = [];
+      let wasmMs;
       if (data.epoch === epoch) {
         new Float32Array(wasm.memory.buffer, pcmPointer, data.pcm.length).set(data.pcm);
-        events = JSON.parse(read(wasm.tinyasr_session_push(session, pcmPointer, data.pcm.length)) || '[]');
+        const beforePush = performance.now();
+        const pointer = wasm.tinyasr_session_push(session, pcmPointer, data.pcm.length);
+        wasmMs = performance.now() - beforePush;
+        events = JSON.parse(read(pointer) || '[]');
       }
       postMessage({ type: 'events', epoch: data.epoch, events, at: data.at,
-        ms: performance.now() - started, bytes: wasm.memory.buffer.byteLength });
+        ms: performance.now() - started, queueMs: performance.timeOrigin + started - data.sentAt,
+        wasmMs, bytes: wasm.memory.buffer.byteLength });
     }
   } catch (error) {
     postMessage({ type: 'error', detail: error.message });

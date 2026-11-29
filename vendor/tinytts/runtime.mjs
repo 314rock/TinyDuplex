@@ -421,6 +421,7 @@ export class Runtime {
                 steps: handle.steps,
                 first,
                 synthesisMs,
+                synthesisStartEpochMs: performance.timeOrigin + start,
                 rtf: synthesisMs / (duration * 1000),
                 linearMemoryBytes: memory.byteLength,
             };

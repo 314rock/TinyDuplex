@@ -1,6 +1,14 @@
 const api = 'https://openrouter.ai/api/';
 const probability = (value) => Number.isFinite(value) && value >= 0 && value <= 1;
 
+export function normalizeApiKey(value) {
+  const key = value.trim();
+  if (key && !/^[A-Za-z0-9._~+/-]+=*$/.test(key)) {
+    throw new Error('Вставте повний ключ OpenRouter без пробілів, лапок, «Bearer» і сторонніх символів.');
+  }
+  return key;
+}
+
 export function validateAnswers(answers, questions) {
   for (const [name, question] of Object.entries(questions)) {
     const answer = answers?.[name];
@@ -15,10 +23,16 @@ export function validateAnswers(answers, questions) {
 }
 
 async function post(path, key, body, signal) {
+  const token = normalizeApiKey(key ?? '');
+  if (!token) throw new Error('Введіть ключ OpenRouter у налаштуваннях.');
   const response = await fetch(api + path, {
-    method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
     body: JSON.stringify(body), signal, cache: 'no-store', redirect: 'error', credentials: 'omit',
   });
+  if (response.status === 401) {
+    const service = path === 'alpha/decisions' ? 'Decisions' : 'розмовної моделі';
+    throw new Error(`OpenRouter відхилив авторизацію для ${service} (401). Перевірте чинність і повноту ключа.`);
+  }
   if (!response.ok) throw new Error(`OpenRouter HTTP ${response.status}`);
   return response;
 }

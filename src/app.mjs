@@ -1,6 +1,9 @@
 import { benchmark } from './benchmark.mjs';
+import { drawDiagnostics } from './diagnostics-view.mjs';
 import { Duplex } from './duplex.mjs';
-import { csv, download } from './metrics.mjs';
+import { AUDIO_INTERVALS, csv, download } from './metrics.mjs';
+import { normalizeApiKey } from './openrouter.mjs';
+import { replay } from './replay.mjs';
 import { studio } from './studio.mjs';
 
 const $ = id => document.getElementById(id);
@@ -13,7 +16,7 @@ $('language').onchange = event => {
 };
 
 const library = studio();
-let engine, lastReport, bench, benchmarkReport, displayError = '', renderAt = 0;
+let engine, lastReport, bench, benchmarkReport, replayControl, replayReport, displayError = '', renderAt = 0;
 let historyKey, decisionKey, timelineKey, waveIndex = 0;
 const bars = Array.from({ length: 53 }, () => document.createElement('i'));
 $('wave').append(...bars);
@@ -25,24 +28,41 @@ const number = (id, fallback) => {
   return Number.isFinite(value) ? Math.max(Number(field.min), Math.min(Number(field.max), value)) : fallback;
 };
 
-function settings() {
-  return { language: $('language').value, voice: $('voice').value, key: $('key').value.trim(),
+function readApiKey() {
+  const field = $('key');
+  try {
+    const key = normalizeApiKey(field.value);
+    field.setCustomValidity('');
+    return key;
+  } catch (error) {
+    field.setCustomValidity(error.message);
+    field.reportValidity();
+    throw error;
+  }
+}
+
+function settings(key = '') {
+  return { language: $('language').value, voice: $('voice').value, key,
     mode: $('mode').value, decision: $('decision').value, llm: $('llm').value.trim() || 'google/gemini-3.1-flash-lite',
     eou: number('eou', 0.62), vad: number('vad', 0.012), pace: $('pace').value,
-    cooldown: Number($('cooldown').value), speculate: $('speculate').checked,
+    cooldown: Number($('cooldown').value), experiment: $('speculate').value,
+    decisionSchema: $('decision-schema').value, asrQueueMs: Number($('asr-queue').value),
     prompt: $('prompt').value.trim() || initialPrompt($('language').value),
   };
 }
 
 function status() {
   const busy = engine?.active;
-  $('start').disabled = !!busy || !!bench;
+  const disabled = !!busy || !!bench || !!replayControl;
+  $('start').disabled = disabled;
   $('stop').disabled = !busy;
   for (const id of ['mute', 'interrupt', 'clear']) $(id).disabled = !engine?.ready;
-  $('session-settings').disabled = !!busy || !!bench;
-  $('studio-fields').disabled = !!busy || !!bench;
-  $('bench-local').disabled = $('bench-cloud').disabled = !!busy || !!bench;
+  $('session-settings').disabled = disabled;
+  $('studio-fields').disabled = disabled;
+  $('bench-local').disabled = $('bench-cloud').disabled = disabled;
   $('bench-stop').disabled = !bench;
+  $('replay-start').disabled = $('replay-modes').disabled = $('replay-limit').disabled = disabled;
+  $('replay-stop').disabled = !replayControl;
   $('mute').setAttribute('aria-pressed', String(!!engine?.muted));
   set('mute', engine?.muted ? 'Увімкнути мікрофон' : 'Вимкнути мікрофон');
   set('mic-badge', !engine?.ready || engine.muted ? 'Мікрофон вимкнено' : engine.speaking ? 'Ви говорите' : 'Слухаємо');
@@ -51,8 +71,39 @@ function status() {
   $('action').dataset.error = String(!!displayError);
 }
 
+function showRouting(session) {
+  $('session-routing').hidden = !session;
+  if (!session) return;
+  const active = !!engine?.active;
+  const pending = active && !!engine.decisionAbort;
+  const missingKey = !session.cloud && ['C', 'D'].includes(session.mode);
+  const decisions = session.decisions ?? (missingKey ? 'Потрібен ключ OpenRouter' : 'Вимкнено в цьому режимі');
+  set('session-mode', session.mode);
+  set('session-llm', session.cloud ? session.llm : 'Локальне повторення');
+  set('session-decisions', decisions);
+  set('session-speculation', session.speculation ? session.experiment : 'Вимкнено');
+  set('decision-state', !active ? 'Сесію завершено' : pending ? 'Запит Decisions триває' : session.decisions ? 'Decisions увімкнено' :
+    missingKey ? 'Decisions потребує ключа' : 'Локальні правила');
+  $('decision-state').dataset.active = String(pending);
+}
+
+function showDiagnostics(report) {
+  const session = report.session;
+  if (!session) return;
+  let backchannels;
+  if (session.mode !== 'D') backchannels = `У режимі ${session.mode} короткі реакції вимкнено.`;
+  else if (!session.cloud) backchannels = 'У режимі D короткі реакції потребують ключа OpenRouter, введеного перед запуском.';
+  else if (!session.backchannels) backchannels = 'Короткі реакції вимкнено в параметрах цього сеансу.';
+  else backchannels = engine?.active ? 'Очікуємо перший запит до Decisions.' : 'У цьому сеансі запитів до Decisions не було.';
+  drawDiagnostics(report.traces, {
+    backchannels,
+    speculation: session.speculation ? 'Поки немає спроб попередньої генерації.' : 'Попередню генерацію вимкнено для цього сеансу.',
+  });
+}
+
 function render() {
   status();
+  showRouting(engine?.metrics.session ?? lastReport?.session);
   const now = performance.now();
   if (now - renderAt >= 60) {
     const level = Math.min(1, (engine?.ready ? engine.level ?? 0 : 0) * 12);
@@ -64,7 +115,10 @@ function render() {
     }
     waveIndex++;
   }
-  if (!engine) return;
+  if (!engine) {
+    if (lastReport) showDiagnostics(lastReport);
+    return;
+  }
   set('committed', engine.transcript.committed);
   set('partial', engine.transcript.draft);
   set('reply', engine.reply?.approved ? engine.reply.text : '');
@@ -88,8 +142,6 @@ function render() {
   const ms = value => value === null || value === undefined ? '—' : `${Math.round(value)} мс`;
   const prob = value => value === null || value === undefined ? '—' : `${Math.round(value * 100)}%`;
   const applied = value => value === undefined ? '—' : value ? 'Увімкнено' : 'Вимкнено';
-  set('decision-state', engine.decisionAbort ? 'Запит триває' : engine.semantic ? 'Decisions' : 'Локальні правила');
-  $('decision-state').dataset.active = String(!!engine.decisionAbort);
   const pairs = {
     'VAD': state.speech_active ? 'Мовлення' : 'Тиша', 'Пауза': ms(state.pause_ms), 'Кінець висловлювання (EOU)': prob(state.eou_probability),
     'Відтворення': output[engine.outputState], 'Потік відповіді': generation[engine.generationState],
@@ -103,7 +155,8 @@ function render() {
   $('signals').replaceChildren(...Object.entries(pairs).flatMap(([name, value]) => [text('dt', name), text('dd', value)]));
   if (decisionKey !== decision) {
     decisionKey = decision;
-    const probabilities = decision?.answers.next_action?.probabilities ?? decision?.answers.interruption_type?.probabilities ?? {};
+    const probabilities = decision?.answers.backchannel_type?.probabilities ?? decision?.answers.next_action?.probabilities ??
+      decision?.answers.interruption_type?.probabilities ?? {};
     $('probabilities').replaceChildren(...Object.entries(probabilities).map(([action, value]) => {
       const row = text('div', ''); row.className = 'bar';
       const progress = Object.assign(document.createElement('progress'), { max: 1, value });
@@ -119,6 +172,7 @@ function render() {
     $('timeline').replaceChildren(...timeline.map(item => text('li', `${item.ms} мс · ${item.stage} · ${item.action}`)));
   }
   drawMetrics(report);
+  showDiagnostics(report);
 }
 
 const metricNames = {
@@ -127,7 +181,13 @@ const metricNames = {
   vad_end_to_playback_schedule_ms: 'Пауза → планування звуку, мс', barge_in_main_estimate_ms: 'Barge-in до JS, мс',
   turn_to_playback_schedule_ms: 'Дозвіл відповіді → планування звуку, мс',
   playback_stop_command_ms: 'Команда зупинки, мс', tts_stream_cancel_settled_ms: 'Скасування потоку TTS, мс',
+  barge_in_confirmation_ms: 'Приглушення → класифікація перебивання, мс',
+  asr_worker_queue_ms: 'Очікування ASR Worker, мс', asr_wasm_push_ms: 'Виклик ASR WASM, мс',
+  asr_push_with_eou_or_commit_ms: 'ASR WASM із EOU або підтвердженням тексту, мс',
+  speculation_validation_ms: 'Перевірка заготовки в Jev, мс',
+  discarded_speculation_wasm_ms: 'Синтез відкинутої першої фрази, мс',
   backchannel_to_schedule_ms: 'Планування реакції, мс', asr_rtf: 'ASR RTF', tts_rtf: 'TTS RTF',
+  ...Object.fromEntries(AUDIO_INTERVALS.map(([key, , , label]) => [key, `${label}, мс`])),
 };
 
 function drawMetrics(report) {
@@ -138,10 +198,17 @@ function drawMetrics(report) {
   const body = table.createTBody();
   for (const [metric, row] of Object.entries(report.latency)) {
     const tr = body.insertRow();
-    tr.append(text('td', metricNames[metric] ?? metric), ...[row.p50, row.p95, row.p99, row.n].map(value => text('td', Number(value.toFixed(2)))));
+    tr.append(text('td', metricNames[metric] ?? metric), ...[row.p50, row.p95, row.p99, row.n].map(value =>
+      text('td', Number(value.toFixed(value >= 1000 ? 0 : 2)))));
   }
-  const peak = Object.entries(report.peaks).map(([key, value]) => `${key.startsWith('asr') ? 'ASR' : 'TTS'} ${(value / 1048576).toFixed(0)} MiB`);
+  const peak = Object.entries(report.peaks).filter(([key]) => key.endsWith('_wasm_bytes'))
+    .map(([key, value]) => `${key.startsWith('asr') ? 'ASR' : 'TTS'} ${(value / 1048576).toFixed(0)} MiB`);
+  const counts = report.counts;
   $('metrics').replaceChildren(table, text('p', `Піки WASM · ${peak.join(' · ')}`),
+    text('p', `Черга ASR · ${report.peaks.asr_queue_audio_ms ?? 0} / ${report.session?.asr_queue_ms ?? 400} мс`),
+    text('p', `Пропущені блоки ASR за VAD · мовлення ${counts.asr_dropped_vad_speech ?? 0} · тиша ${counts.asr_dropped_vad_quiet ?? 0}`),
+    text('p', `Пропущені блоки до головного потоку · мовлення ${counts.capture_dropped_vad_speech ?? 0} · тиша ${(counts.capture_dropped_frames ?? 0) - (counts.capture_dropped_vad_speech ?? 0)}`),
+    text('p', `Пропущені блоки при відкритому потоці TTS · ${counts.asr_dropped_while_tts_stream_open ?? 0}`),
     text('p', `Відомі витрати · ${report.known_cost_usd == null ? '—' : `$${report.known_cost_usd.toFixed(6)}`}`));
 }
 
@@ -157,8 +224,11 @@ function stop() {
 
 $('start').onclick = async () => {
   displayError = '';
+  let key;
+  try { key = readApiKey(); }
+  catch (error) { displayError = error.message; render(); return; }
   library.stopPreview();
-  const config = settings();
+  const config = settings(key);
   const run = new Duplex(config, { update: render, error: message => {
     if (engine === run) { displayError = message; render(); }
   },
@@ -176,17 +246,26 @@ $('start').onclick = async () => {
     render();
   }
 };
+$('key').oninput = () => {
+  const field = $('key');
+  if (!field.validity.customError) return;
+  if (displayError === field.validationMessage) displayError = '';
+  field.setCustomValidity('');
+  render();
+};
 $('stop').onclick = () => { displayError = ''; stop(); };
 $('mute').onclick = () => engine?.toggleMute();
 $('interrupt').onclick = () => engine?.interrupt();
 $('clear').onclick = () => engine?.clear();
 addEventListener('pagehide', stop);
+addEventListener('pagehide', () => { replayControl?.abort(); bench?.abort(); });
 
-function report() { return { live: engine?.metrics.report() ?? lastReport ?? null, comparison: benchmarkReport ?? null }; }
+function report() { return { live: engine?.metrics.report() ?? lastReport ?? null, comparison: benchmarkReport ?? null,
+  speech_replay: replayReport ?? null }; }
 $('export-json').onclick = () => download('tinyduplex-report.json', JSON.stringify(report(), null, 2), 'application/json');
 $('export-csv').onclick = () => {
-  const { live, comparison } = report();
-  const rows = [['group', 'metric', 'statistic', 'value']];
+  const { live, comparison, speech_replay } = report();
+  const rows = [['group', 'metric', 'statistic', 'value', 'session_time_ms', 'turn', 'revision']];
   for (const [metric, stats] of Object.entries(live?.latency ?? {})) {
     for (const [key, value] of Object.entries(stats)) rows.push(['live', metric, key, value]);
   }
@@ -196,15 +275,31 @@ $('export-csv').onclick = () => {
   for (const [kind, values] of Object.entries(live?.charges ?? {})) {
     for (const [metric, value] of Object.entries(values)) rows.push(['live', kind, metric, value]);
   }
+  for (const [group, entries] of Object.entries(live?.traces ?? {})) {
+    for (const trace of entries) {
+      for (const [stage, at] of Object.entries(trace.marks ?? {})) rows.push([group, trace.id, stage, '', at, trace.turn, trace.revision]);
+      for (const { stage, reason, ms } of trace.steps) rows.push([group, trace.id, stage, reason ?? '', ms, trace.turn, trace.revision]);
+    }
+  }
   for (const run of comparison?.runs ?? []) {
     for (const [metric, value] of Object.entries(run.summary)) rows.push([run.model, metric, '', typeof value === 'object' ? JSON.stringify(value) : value]);
     for (const row of run.rows) rows.push([run.model, row.id, row.expected, row.actual ?? row.error]);
   }
-  download('tinyduplex-report.csv', '\ufeff' + csv(rows), 'text/csv');
+  for (const { mode, rows: fixtures, summary } of speech_replay?.runs ?? []) {
+    for (const [metric, value] of Object.entries(summary ?? {})) rows.push([`replay_${mode}`, metric, '', typeof value === 'object' ? JSON.stringify(value) : value]);
+    for (const fixture of fixtures) {
+      for (const point of fixture.checkpoints) rows.push([`replay_${mode}`, fixture.id, 'latency_ms', point.latency_ms, point.end_ms]);
+      rows.push([`replay_${mode}`, fixture.id, 'final_answer', JSON.stringify(fixture.final_answer)]);
+    }
+  }
+  download('tinyduplex-report.csv', '\ufeff' + csv(rows.map(row => Array.from({ length: 7 }, (_, i) => row[i] ?? ''))), 'text/csv');
 };
 
 async function runBench(cloud) {
-  const config = settings();
+  let key;
+  try { key = cloud ? readApiKey() : ''; }
+  catch (error) { set('bench-result', error.message); return; }
+  const config = settings(key);
   if (cloud && !config.key) { set('bench-result', 'Введіть ключ OpenRouter у налаштуваннях.'); return; }
   bench = new AbortController();
   const models = cloud ? [...$('decision').options].map(option => option.value).concat(null) : [null];
@@ -221,4 +316,40 @@ async function runBench(cloud) {
 $('bench-local').onclick = () => void runBench(false);
 $('bench-cloud').onclick = () => void runBench(true);
 $('bench-stop').onclick = () => bench?.abort();
+
+$('replay-start').onclick = async () => {
+  let context, config;
+  try {
+    const key = readApiKey();
+    if (!key) throw new Error('Введіть ключ OpenRouter у налаштуваннях.');
+    config = { ...settings(key), language: 'uk' };
+    if ($('language').value !== 'uk') config.prompt = initialPrompt('uk');
+    if (config.decisionSchema === 'legacy') throw new Error('Для порівняння A–E виберіть «Окремі оцінки» у параметрах розмови.');
+    const Context = globalThis.AudioContext ?? globalThis.webkitAudioContext;
+    if (!Context) throw new Error('Для прогону потрібна підтримка Web Audio.');
+    context = new Context({ latencyHint: 'interactive' });
+    replayControl = new AbortController();
+    status();
+    library.stopPreview();
+    set('replay-result', 'Завантажуємо набір записів…');
+    await context.resume();
+    const results = await replay(context, config, { signal: replayControl.signal, modes: [...$('replay-modes').value],
+      limit: Number($('replay-limit').value), prepareCues: (audio, options) => library.prepare(audio, options),
+      getCue: category => library.get(category), report: value => { replayReport = value; },
+      progress: (mode, done, total) => set('replay-result', `${mode} · ${done} / ${total}`) });
+    set('replay-result', results.runs.map(({ mode, summary }) => {
+      const ms = value => value == null ? '—' : `${Math.round(value)} мс`;
+      return `${mode} · ${summary.completed} записів · p50 ${ms(summary.p50_ms)} · p95 ${ms(summary.p95_ms)}\n` +
+        `Передчасні ${summary.premature_cases} · без фінальної відповіді ${summary.missing_final_replies} · збіг назви ${summary.matching_final_answers}`;
+    }).join('\n\n'));
+  } catch (error) {
+    set('replay-result', replayControl?.signal.aborted ? 'Прогін зупинено. Часткові результати доступні у JSON.' : error.message);
+  } finally {
+    if (context) { library.release(); await context.close().catch(() => {}); }
+    if (config) config.key = '';
+    replayControl = null;
+    status();
+  }
+};
+$('replay-stop').onclick = () => replayControl?.abort();
 render();

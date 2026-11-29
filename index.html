@@ -45,7 +45,7 @@
             <label>Мова<select id="language"><option value="uk" selected>Українська</option><option value="en">English</option><option value="ru">Русский</option></select></label>
             <label>Голос<select id="voice"><option selected>M1</option><option>M2</option><option>M3</option><option>M4</option><option>M5</option><option>F1</option><option>F2</option><option>F3</option><option>F4</option><option>F5</option></select></label>
           </div>
-          <label>Ключ OpenRouter<input id="key" type="password" placeholder="sk-or-v1-…" autocomplete="off" spellcheck="false"></label>
+          <label>Ключ OpenRouter<input id="key" type="password" placeholder="Вставте повний ключ" autocomplete="off" spellcheck="false"></label>
           <p class="note">Без ключа асистент локально повторює розпізнане. З ключем OpenRouter отримує текст і стан розмови. Аудіо обробляється на пристрої.</p>
           <label>Decisions<select id="decision"><option value="typesafe/jev-1.14">TypeSafe Jev 1.14</option><option value="baseten/joey-1">Baseten Joey 1</option><option value="perplexity/pplx-decider-flash-v1.3:free">Perplexity Decider Flash V1.3 (free)</option><option value="perplexity/pplx-decider-flash-v1.2">Perplexity Decider Flash V1.2</option></select></label>
           <label>Розмовна модель<input id="llm" value="google/gemini-3.1-flash-lite" spellcheck="false"></label>
@@ -56,7 +56,13 @@
               <label>Поріг VAD (RMS)<input id="vad" type="number" min="0.001" max="0.2" step="0.001" value="0.012"></label>
             </div>
             <label>Інтервал реакцій<select id="cooldown"><option value="0">Вимкнено</option><option value="5000" selected>Від 5 секунд</option><option value="9000">Від 9 секунд</option></select></label>
-            <label class="check"><input id="speculate" type="checkbox"> Спекулятивна генерація у режимі D</label>
+            <label>Спекуляція у режимі D<select id="speculate">
+              <option value="A">A · Послідовно</option><option value="B">B · Текст паралельно з Decisions</option>
+              <option value="C">C · Текст за раннім прогнозом</option><option value="D">D · Текст і перший PCM</option>
+              <option value="E">E · Адаптивно з перевіркою Jev</option>
+            </select></label>
+            <label>Схема Decisions<select id="decision-schema"><option value="independent">Окремі оцінки</option><option value="legacy">Спільний next_action</option></select></label>
+            <label>Межа черги ASR<select id="asr-queue"><option value="400">400 мс</option><option value="800">800 мс</option><option value="1600">1600 мс</option></select></label>
             <label>Системна інструкція<textarea id="prompt" rows="4"></textarea></label>
           </details>
         </fieldset>
@@ -65,12 +71,28 @@
     <div class="observability">
       <section class="panel" aria-labelledby="decision-title">
         <div class="section-head"><h2 id="decision-title">Діагностика рішень</h2><span class="status" id="decision-state">Очікування</span></div>
+        <dl id="session-routing" class="signals routing" hidden>
+          <dt>Режим цього сеансу</dt><dd id="session-mode"></dd>
+          <dt>Розмовна модель</dt><dd id="session-llm"></dd>
+          <dt>Decisions</dt><dd id="session-decisions"></dd>
+          <dt>Попередня генерація</dt><dd id="session-speculation"></dd>
+        </dl>
         <dl id="signals" class="signals"></dl>
         <div id="probabilities" class="probabilities"></div>
+        <details open><summary>Чому прозвучала або не прозвучала реакція</summary>
+          <div id="trace-backchannels" class="trace-list" data-empty="Очікуємо рішення. Для відтворення реакцій потрібні режим D та ключ OpenRouter.">Очікуємо рішення. Для відтворення реакцій потрібні режим D та ключ OpenRouter.</div>
+        </details>
+        <details open><summary>Попередня генерація</summary>
+          <div id="trace-speculation" class="trace-list" data-empty="Історія з’явиться після першої спроби попередньої генерації.">Історія з’явиться після першої спроби попередньої генерації.</div>
+        </details>
         <details><summary>Хронологія</summary><ol id="timeline" class="timeline"></ol></details>
       </section>
       <section class="panel" aria-labelledby="bench-title">
         <h2 id="bench-title">Вимірювання</h2>
+        <details open><summary>Етапи до першого звуку</summary>
+          <p class="note">Відлік від оціненого кінця мовлення. Від’ємний час означає, що робота почалася раніше. Остання мітка — планування у браузері.</p>
+          <div id="trace-responses" class="trace-list" data-empty="Час етапів з’явиться після першої відповіді.">Час етапів з’явиться після першої відповіді.</div>
+        </details>
         <div id="metrics" class="metrics note">Метрики з’являться після запуску.</div>
         <div class="controls exports"><button id="export-json" type="button">JSON</button><button id="export-csv" type="button">CSV</button></div>
         <details>
@@ -78,6 +100,17 @@
           <p class="note">108 синтетичних сценаріїв українською, англійською та російською. Хмарний прогін використовує ключ OpenRouter.</p>
           <div class="controls"><button id="bench-local" type="button">Локальні правила</button><button id="bench-cloud" type="button">Усі моделі</button><button id="bench-stop" type="button" disabled>Зупинити</button></div>
           <pre id="bench-result" class="bench-result" aria-live="polite"></pre>
+        </details>
+        <details>
+          <summary>Стратегії A–E на однакових записах</summary>
+          <p class="note">100 українських записів на стратегію. Мікрофон вимкнено. Запуск надсилає транскрипції до OpenRouter і може витрачати кредити.</p>
+          <label>Стратегії<select id="replay-modes">
+            <option value="ABCDE">Усі A–E</option><option value="AB">A і B</option><option value="AC">A і C</option>
+            <option value="AD">A і D</option><option value="AE">A і E</option>
+          </select></label>
+          <label>Записів на стратегію<select id="replay-limit"><option value="5">5 · пробний</option><option value="100">100 · повний</option></select></label>
+          <div class="controls"><button id="replay-start" type="button">Запустити з OpenRouter</button><button id="replay-stop" type="button" disabled>Зупинити</button></div>
+          <pre id="replay-result" class="bench-result" aria-live="polite"></pre>
         </details>
       </section>
     </div>

@@ -67,13 +67,24 @@ summary + label, summary + p { margin-top: 6px; }
 .signals { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px 12px; font-size: .875rem; }
 .signals dt { color: var(--muted); }
 .signals dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+.routing { grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr); }
+.routing dd { overflow-wrap: anywhere; }
 .probabilities .bar { display: grid; align-items: center; grid-template-columns: minmax(105px, 1fr) 2fr 42px; gap: 10px; font-size: .82rem; margin-block: 5px; }
 progress { width: 100%; height: 7px; accent-color: var(--accent); }
 .timeline { list-style: none; max-height: 180px; padding: 0; margin: 5px 0 0; overflow: auto; font: .78rem/1.5 ui-monospace, monospace; color: var(--muted); }
+.trace-list { color: var(--muted); font-size: .875rem; }
+.trace-list summary { font-weight: 550; }
+.trace-table { overflow: auto; }
+.trace-table td:first-child { white-space: normal; }
 .metrics, .bench-result { margin-top: 10px; overflow: auto; }
 table { width: 100%; border-collapse: collapse; font-size: .8rem; }
 th, td { text-align: left; padding: 5px; border-bottom: 1px solid var(--line); white-space: nowrap; }
 th { color: var(--text); }
+.metrics table { table-layout: fixed; }
+.metrics th, .metrics td { white-space: normal; overflow-wrap: anywhere; padding-inline: 4px; }
+.metrics th:first-child, .metrics td:first-child { width: 45%; }
+.metrics th:not(:first-child), .metrics td:not(:first-child) { text-align: right; font-variant-numeric: tabular-nums; }
+.metrics th:last-child, .metrics td:last-child { width: 9%; }
 .exports { margin-top: 10px; }
 .bench-result { font: .79rem/1.5 ui-monospace, monospace; white-space: pre-wrap; }
 .studio { margin-bottom: 35px; }

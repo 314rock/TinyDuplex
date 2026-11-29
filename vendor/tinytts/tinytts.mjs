@@ -168,7 +168,7 @@ export class TinyTTS {
     }
 
     async *synthesizeStream(input, options = {}) {
-        const { signal, maxQueuedChunks = 4, ...synthOptions } = options ?? {};
+        const { signal, maxQueuedChunks = 4, onFirstAudioStage, ...synthOptions } = options ?? {};
         if (!Number.isInteger(maxQueuedChunks) || maxQueuedChunks < 1 || maxQueuedChunks > 32) {
             throw new TypeError("maxQueuedChunks must be an integer between 1 and 32.");
         }
@@ -191,6 +191,12 @@ export class TinyTTS {
         let failure = null;
         let pendingPushes = 0;
         let firstChunkTtfaMs = null;
+        let firstPhrase = false;
+        const markFirstPhrase = () => {
+            if (firstPhrase) return;
+            firstPhrase = true;
+            onFirstAudioStage?.("phrase_ready", performance.now());
+        };
 
         const pcmQueue = [];
         let wakeConsumer = null;
@@ -218,6 +224,7 @@ export class TinyTTS {
 
         let iterator = null;
         try {
+            if (!isIncremental) markFirstPhrase();
             await this.#send("stream-start", {
                 streamId,
                 text: isIncremental ? null : input,
@@ -245,6 +252,7 @@ export class TinyTTS {
                                 await waitFor((r) => { wakeProducer = r; });
                             }
                             if (aborted || failure) break;
+                            markFirstPhrase();
                             await this.#send("stream-push", { streamId, text: seg }).promise;
                             pushedAny = true;
                             workerHasText = true;
@@ -255,6 +263,7 @@ export class TinyTTS {
                     if (!aborted && !failure) {
                         const tail = segmenter.flush();
                         for (const seg of tail) {
+                            markFirstPhrase();
                             await this.#send("stream-push", { streamId, text: seg }).promise;
                             pushedAny = true;
                             workerHasText = true;
@@ -303,7 +312,12 @@ export class TinyTTS {
                             notify(wakeProducer); wakeProducer = null;
                         }
                         if (firstChunkTtfaMs === null) {
-                            firstChunkTtfaMs = performance.now() - startedAt;
+                            const receivedAt = performance.now();
+                            firstChunkTtfaMs = receivedAt - startedAt;
+                            const wasmStart = chunk.synthesisStartEpochMs - performance.timeOrigin;
+                            onFirstAudioStage?.("wasm_start", wasmStart);
+                            onFirstAudioStage?.("wasm_end", wasmStart + chunk.synthesisMs);
+                            onFirstAudioStage?.("first_pcm", receivedAt);
                         }
                         pcmQueue.push({ ...chunk, ttfaMs: firstChunkTtfaMs });
                         notify(wakeConsumer); wakeConsumer = null;

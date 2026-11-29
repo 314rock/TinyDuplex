@@ -87,6 +87,8 @@ export interface SynthesisOptions {
 
 export interface StreamSynthesisOptions extends SynthesisOptions {
     signal?: AbortSignal;
+    /** First-phrase timing, in milliseconds relative to the caller's performance.timeOrigin. */
+    onFirstAudioStage?: (stage: "phrase_ready" | "wasm_start" | "wasm_end" | "first_pcm", at: number) => void;
     /** Maximum number of synthesized PCM chunks buffered ahead of consumption (default 4). */
     maxQueuedChunks?: number;
 }
@@ -116,6 +118,7 @@ export interface StreamChunkResult {
     first: boolean;
     synthesisMs: number;
     ttfaMs: number;
+    synthesisStartEpochMs: number;
     rtf: number;
     linearMemoryBytes: number;
 }

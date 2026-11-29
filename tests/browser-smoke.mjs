@@ -13,6 +13,7 @@ const wasm = new URL('../vendor/tinytts/assets/tinytts-simd128.wasm', import.met
 const browser = process.argv[2] ?? 'C:/Program Files/Google/Chrome/Application/chrome.exe';
 const fixtureGap = Number(process.argv[3] ?? 3.4);
 const pace = process.argv[4] ?? 'responsive';
+const checkReplay = process.argv.includes('--replay');
 assert.ok(['balanced', 'responsive'].includes(pace));
 const temporary = `.deps/browser-${Date.now()}/`;
 await mkdir(path(temporary), { recursive: true });
@@ -94,6 +95,12 @@ try {
   const mobile = await send('Page.captureScreenshot', { format: 'png' });
   await writeFile(path('reports/mobile.local.png'), Buffer.from(mobile.data, 'base64'));
   await send('Emulation.clearDeviceMetricsOverride');
+  await evaluate(`document.querySelector('#key').value = 'sk-or-v1-…'; document.querySelector('#start').click()`);
+  assert.ok(await evaluate(`document.querySelector('#action').textContent.includes('Вставте повний ключ OpenRouter') &&
+    document.querySelector('#key').validity.customError && document.querySelector('#stop').disabled`));
+  await evaluate(`document.querySelector('#bench-cloud').click()`);
+  assert.ok(await evaluate(`document.querySelector('#bench-result').textContent.includes('Вставте повний ключ OpenRouter')`));
+  await evaluate(`document.querySelector('#key').value = ''; document.querySelector('#key').dispatchEvent(new Event('input'))`);
   await evaluate(`document.querySelector('#bench-local').click()`);
   assert.ok(await until(() => evaluate(`document.querySelector('#bench-result').textContent.includes('108/108')`)));
   await evaluate(`document.querySelector('#mode').value = 'B'; document.querySelector('#pace').value = ${JSON.stringify(pace)}; document.querySelector('#start').click()`);
@@ -106,10 +113,141 @@ try {
   assert.ok(outcome.timeline.includes('playback · first schedule'), 'Expected actual TinyTTS playback scheduling');
   assert.ok(outcome.timeline.includes('interruption · interruption'), 'Expected local overlap confirmation');
   assert.ok(outcome.log.match(/деталь|поїзд/i), 'Expected recognition of the overlapping Ukrainian utterance');
+  assert.ok(await evaluate(`document.querySelector('#trace-responses').textContent.includes('Початок синтезу WASM')`));
+  const captureExport = (format) => evaluate(`(async () => {
+    const originalCreate = URL.createObjectURL;
+    let saved;
+    URL.createObjectURL = blob => { saved = blob.text(); return originalCreate.call(URL, blob); };
+    try { document.querySelector('#export-${format}').click(); return await saved; }
+    finally { URL.createObjectURL = originalCreate; }
+  })()`);
+  const exported = JSON.parse(await captureExport('json'));
+  const responses = exported.live.traces.responses.filter(trace => trace.marks.audio_scheduled !== undefined);
+  assert.equal(responses.length, 2);
+  for (const { marks } of responses) {
+    const ordered = ['generation_start', 'first_text', 'phrase_ready', 'wasm_start', 'wasm_end', 'first_pcm', 'audio_scheduled'];
+    assert.ok(ordered.every((stage, i) => Number.isFinite(marks[stage]) && (!i || marks[stage] >= marks[ordered[i - 1]])));
+    assert.ok(marks.audio_scheduled >= marks.turn_allowed);
+  }
   await evaluate(`document.querySelector('#mute').click()`);
   assert.equal(await evaluate(`document.querySelector('#mute').getAttribute('aria-pressed')`), 'true');
   await evaluate(`document.querySelector('#stop').click()`);
   assert.equal(await evaluate(`document.querySelector('#start').disabled`), false);
+  assert.ok(await evaluate(`document.querySelector('#trace-responses').textContent.includes('Web Audio: заплановано')`));
+  const csv = await captureExport('csv');
+  assert.ok(csv.includes('"session_time_ms","turn","revision"'));
+  assert.ok(csv.includes('"wasm_start"') && csv.includes('"audio_scheduled"'));
+  await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+  assert.ok(await evaluate(`(() => { const metrics = document.querySelector('#metrics'); return metrics.scrollWidth <= metrics.clientWidth; })()`));
+  await send('Emulation.clearDeviceMetricsOverride');
+
+  await evaluate(`document.querySelector('#mode').value = 'D'; document.querySelector('#start').click()`);
+  assert.equal(await evaluate(`document.querySelector('#session-mode').textContent`), 'D');
+  assert.equal(await evaluate(`document.querySelector('#session-decisions').textContent`), 'Потрібен ключ OpenRouter');
+  await evaluate(`document.querySelector('#stop').click()`);
+  await send('Page.reload');
+  await until(() => evaluate(`document.querySelectorAll('#wave i').length === 53`));
+  await evaluate(`(() => {
+    const localFetch = window.fetch;
+    window.fetch = (url, options) => {
+      if (String(url) === 'https://openrouter.ai/api/alpha/decisions') {
+        const request = JSON.parse(options.body);
+        const answers = {
+          backchannel_type: { type: 'choice', choice: 'neutral_mhm', probabilities: {
+            neutral_mhm: .8, attentive_ack: .1, invite_continue: .1 } },
+          turn_complete: { type: 'noul', noul: .2 }, backchannel_appropriate: { type: 'noul', noul: window.mockReactionTiming ?? .2 },
+          sensitive_context: { type: 'noul', noul: .2 },
+          speculation_ready: { type: 'noul', noul: .95 }, response_still_valid: { type: 'noul', noul: .95 },
+          interruption_type: { type: 'choice', choice: 'interruption', probabilities: {
+            interruption: .9, acknowledgment: .03, noise_or_echo: .03, uncertain: .04 } },
+        };
+        return Promise.resolve(Response.json({ answers: Object.fromEntries(Object.keys(request.questions).map(name => [name, answers[name]])) }));
+      }
+      if (String(url) === 'https://openrouter.ai/api/v1/chat/completions') {
+        const request = JSON.parse(options.body);
+        if (request.model !== 'google/gemini-3.1-flash-lite' || !request.messages.at(-1)?.content) {
+          throw new Error('The Gemini request must include the model and final ASR turn');
+        }
+        const events = [
+          { choices: [{ delta: { content: 'Усе добре. Дякую, що запитав.' } }] },
+          { choices: [{ delta: {}, finish_reason: 'stop' }] },
+        ];
+        const newline = String.fromCharCode(10);
+        const body = events.map(event => 'data: ' + JSON.stringify(event) + newline + newline)
+          .concat('data: [DONE]' + newline + newline).join('');
+        return Promise.resolve(new Response(body, { headers: { 'Content-Type': 'text/event-stream' } }));
+      }
+      if (String(url).startsWith('https://openrouter.ai/')) throw new Error('Unexpected cloud request in diagnostics test');
+      return localFetch(url, options);
+    };
+    document.querySelector('#mode').value = 'D';
+    document.querySelector('#key').value = 'sk-or-v1-synthetic-test';
+    document.querySelector('#start').click();
+  })()`);
+  assert.equal(await evaluate(`document.querySelector('#session-decisions').textContent`), 'typesafe/jev-1.14');
+  await until(() => evaluate(`document.querySelector('#trace-backchannels').textContent.includes('Модель не рекомендує реакцію')`));
+  await until(() => evaluate(`document.querySelector('#trace-responses').textContent.includes('Заплановано у Web Audio')`));
+  const cloudExport = JSON.parse(await captureExport('json'));
+  assert.ok(cloudExport.live.traces.responses.some(trace => trace.source === 'llm' &&
+    trace.turn_reason === 'Локальний дозвіл після тривалої паузи' && Number.isFinite(trace.marks.audio_scheduled)));
+  await evaluate(`document.querySelector('#stop').click()`);
+  assert.equal(await evaluate(`document.querySelector('#session-mode').textContent`), 'D');
+  assert.equal(await evaluate(`document.querySelector('#session-decisions').textContent`), 'typesafe/jev-1.14');
+  assert.equal(await evaluate(`document.querySelector('#key').value.length`), 0);
+  if (checkReplay) {
+    await evaluate(`(() => {
+      document.querySelector('#key').value = 'sk-or-v1-synthetic-test';
+      document.querySelector('#eou').value = '0.99';
+      window.mockReactionTiming = .95;
+      const limit = document.querySelector('#replay-limit');
+      limit.add(new Option('1', '1'));
+      limit.value = '1';
+      document.querySelector('#replay-start').click();
+    })()`);
+    await until(() => evaluate(`document.querySelector('#replay-stop').disabled`), 100000);
+    const report = JSON.parse(await captureExport('json')).speech_replay;
+    assert.deepEqual(report.runs.map(run => run.mode), ['A', 'B', 'C', 'D', 'E']);
+    for (const run of report.runs) {
+      assert.equal(run.rows[0].id, 'clean-01');
+      assert.ok(run.summary.scheduled, `Expected response audio in strategy ${run.mode}`);
+      assert.equal(run.rows[0].errors.length, 0);
+    }
+    assert.equal(report.runs[0].summary.counts.speculative_started, undefined);
+    assert.ok(report.runs[1].summary.counts.speculative_started > 0);
+    assert.ok(report.runs[3].rows[0].speculation.some(trace => trace.steps.some(step => step.stage === 'prefetch_started')));
+    assert.ok(report.runs.some(run => run.rows[0].backchannels.some(trace =>
+      trace.steps.some(step => step.reason === 'SENSITIVE_CONTEXT'))));
+    await writeFile(path('reports/replay-smoke.local.json'), JSON.stringify(report, null, 2));
+    console.log('Replayed clean-01.wav through A–E using mocked OpenRouter responses');
+    const cueSteps = await evaluate(`(async () => {
+      const { Duplex } = await import('./src/duplex.mjs');
+      const context = new AudioContext();
+      const asset = await fetch('./audio/uk/uk_neutral_mhm_2_1.wav');
+      const buffer = await context.decodeAudioData(await asset.arrayBuffer());
+      const duplex = new Duplex({ language: 'uk', mode: 'D', pace: 'responsive', eou: .99, vad: .012, cooldown: 5000, key: 'fixture' },
+        { update() {}, error: message => { throw new Error(message); }, cue: () => ({ id: 'uk_neutral_mhm_2_1', buffer }) });
+      try {
+        await duplex.start({ replayContext: context });
+        const now = performance.now();
+        const trace = duplex.metrics.trace('backchannels', { recommended: true });
+        duplex.utteranceStart = now - 2700;
+        duplex.pauseAt = now - 390;
+        duplex.decisionAt = now;
+        duplex.transcript.draft = 'І тут я ще хотіла додати одну деталь';
+        duplex.transcript.changedAt = now - 170;
+        duplex.lastDecision = { at: now, trace, answers: {
+          turn_complete: { noul: .2 }, backchannel_appropriate: { noul: .95 }, sensitive_context: { noul: .01 },
+          backchannel_type: { choice: 'neutral_mhm', probabilities: { neutral_mhm: .9, attentive_ack: .05, invite_continue: .05 } },
+        } };
+        duplex.tick();
+        await new Promise(resolve => setTimeout(resolve, 500));
+        return trace.steps.map(step => step.stage);
+      } finally { duplex.stop(); await context.close(); }
+    })()`);
+    assert.deepEqual(cueSteps, ['permitted', 'scheduled', 'played']);
+    console.log('Played the bundled Ukrainian «угу» through Web Audio with a mock permission signal');
+  }
+  assert.deepEqual(errors, []);
 } finally {
   ws?.close();
   chrome?.kill();

@@ -1,4 +1,4 @@
-import { ACTIONS, fuse, TURN_QUESTIONS } from './conversation.mjs';
+import { ACTIONS, fuse, LEGACY_TURN_QUESTIONS, TURN_QUESTIONS } from './conversation.mjs';
 import { percentile } from './metrics.mjs';
 import { decide } from './openrouter.mjs';
 
@@ -84,6 +84,7 @@ export async function benchmark(models, { settings, signal, progress }) {
   const runs = [];
   const total = models.length * scenarios.length;
   let done = 0;
+  const questions = settings.decisionSchema === 'legacy' ? LEGACY_TURN_QUESTIONS : TURN_QUESTIONS;
   for (const model of models) {
     const rows = [];
     for (const { id, state, expected } of scenarios) {
@@ -91,9 +92,10 @@ export async function benchmark(models, { settings, signal, progress }) {
       const row = { id, language: state.language, expected };
       try {
         if (model) {
-          const { answers, ms, usage } = await decide({ key: settings.key, model, state, questions: TURN_QUESTIONS, signal });
-          Object.assign(row, { actual: answers.next_action.choice, probabilities: answers.next_action.probabilities, ms,
-            cost: usage?.cost ?? null, fused: fuse(state, answers, settings, { mode: 'D', canCue: true }).action });
+          const { answers, ms, usage } = await decide({ key: settings.key, model, state, questions, signal });
+          const fused = fuse(state, answers, settings, { mode: 'D', canCue: true }).action;
+          Object.assign(row, { actual: answers.next_action?.choice ?? fused, probabilities: answers.next_action?.probabilities ?? null,
+            ms, cost: usage?.cost ?? null, fused });
         } else {
           const at = performance.now();
           const { action } = fuse(state, null, settings);
@@ -109,5 +111,5 @@ export async function benchmark(models, { settings, signal, progress }) {
     runs.push({ model: model ?? 'local', summary: summarize(rows), rows });
     if (signal.aborted) break;
   }
-  return { synthetic: true, interrupted: signal.aborted, runs };
+  return { synthetic: true, interrupted: signal.aborted, decision_schema: questions === TURN_QUESTIONS ? 'independent' : 'legacy', runs };
 }

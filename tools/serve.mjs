@@ -9,16 +9,18 @@ const port = Number(process.argv[2] ?? 8765);
 const types = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8',
   '.json': 'application/json', '.wasm': 'application/wasm', '.wav': 'audio/wav', '.gz': 'application/gzip' };
 const allowed = new Set(['index.html', 'styles.css', 'src', 'workers', 'models', 'audio', 'vendor', 'tests']);
+const replayAsset = /^replay\/(?:manifest\.json|(?:clean|pause|correction|unfinished|interruption)-\d{2}\.wav)$/;
 
 const server = createServer(async (request, response) => {
   try {
     if (!['GET', 'HEAD'].includes(request.method)) { response.writeHead(405).end(); return; }
     const path = decodeURIComponent(new URL(request.url, 'http://localhost').pathname.slice(1)) || 'index.html';
     const parts = path.split('/');
-    if (path.includes('\\') || path.includes(':') || !allowed.has(parts[0]) || parts.some(part => part.startsWith('.'))) {
+    const isReplay = replayAsset.test(path);
+    if (path.includes('\\') || path.includes(':') || (!allowed.has(parts[0]) && !isReplay) || parts.some(part => part.startsWith('.'))) {
       response.writeHead(404).end(); return;
     }
-    const file = resolve(root, ...parts);
+    const file = isReplay ? resolve(root, '.deps', ...parts) : resolve(root, ...parts);
     const info = await stat(file);
     if (!info.isFile()) { response.writeHead(404).end(); return; }
     response.writeHead(200, { 'Content-Type': types[extname(file)] ?? 'application/octet-stream',

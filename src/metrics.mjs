@@ -4,6 +4,20 @@ export function percentile(values, fraction) {
   return sorted[Math.max(0, Math.ceil(fraction * sorted.length) - 1)];
 }
 
+export const AUDIO_INTERVALS = [
+  ['speech_to_asr_ms', 'speech_start', 'asr_first', 'Початок мовлення → перший текст ASR'],
+  ['pause_to_vad_ms', 'speech_end', 'vad_pause', 'Кінець мовлення → пауза VAD'],
+  ['pause_to_eou_ms', 'speech_end', 'eou', 'Кінець мовлення → EOU'],
+  ['decision_request_ms', 'decision_request', 'decision_received', 'Запит → результат Decisions'],
+  ['pause_to_turn_ms', 'speech_end', 'turn_allowed', 'Кінець мовлення → дозвіл відповіді'],
+  ['generation_to_text_ms', 'generation_start', 'first_text', 'Запуск генерації → перший текст'],
+  ['text_to_phrase_ms', 'first_text', 'phrase_ready', 'Перший текст → перша фраза'],
+  ['phrase_to_wasm_ms', 'phrase_ready', 'wasm_start', 'Фраза → початок WASM'],
+  ['first_wasm_ms', 'wasm_start', 'wasm_end', 'Синтез першої фрази у WASM'],
+  ['wasm_to_pcm_ms', 'wasm_end', 'first_pcm', 'Кінець WASM → PCM на головному потоці'],
+  ['pcm_to_schedule_ms', 'first_pcm', 'audio_scheduled', 'Перший PCM → планування звуку'],
+];
+
 export class Metrics {
   startedAt = performance.now();
   samples = {};
@@ -11,6 +25,7 @@ export class Metrics {
   peaks = {};
   timeline = [];
   charges = {};
+  traces = { responses: [], backchannels: [], speculation: [] };
 
   record(name, value) {
     if (!Number.isFinite(value)) return;
@@ -26,6 +41,33 @@ export class Metrics {
   event(stage, action = '') {
     this.timeline.push({ ms: Math.round(performance.now() - this.startedAt), stage, action });
     if (this.timeline.length > 160) this.timeline.shift();
+  }
+
+  trace(group, metadata) {
+    const entries = this.traces[group];
+    const trace = { ...metadata, steps: [] };
+    entries.push(trace);
+    if (entries.length > 24) entries.shift();
+    return trace;
+  }
+
+  mark(trace, stage, at = performance.now()) {
+    if (Number.isFinite(at)) trace.marks[stage] = Math.round((at - this.startedAt) * 10) / 10;
+  }
+
+  step(trace, stage, reason, at = performance.now()) {
+    if (!trace) return;
+    const previous = trace.steps.at(-1);
+    if (previous?.stage === stage && previous.reason === (reason ?? undefined)) return;
+    if (trace.steps.length >= 16) trace.steps.splice(7, 1);
+    trace.steps.push({ stage, ms: Math.round((at - this.startedAt) * 10) / 10, ...(reason && { reason }) });
+  }
+
+  firstAudio(trace, at) {
+    this.mark(trace, 'audio_scheduled', at);
+    for (const [name, from, to] of AUDIO_INTERVALS) {
+      this.record(name, trace.marks[to] - trace.marks[from]);
+    }
   }
 
   usage(kind, usage) {
@@ -46,9 +88,9 @@ export class Metrics {
     const latency = Object.fromEntries(Object.entries(this.samples).map(([key, series]) => [key, {
       n: series.length, p50: percentile(series, 0.5), p95: percentile(series, 0.95), p99: percentile(series, 0.99),
     }]));
-    return { elapsed_s: elapsed, counts: this.counts, peaks: this.peaks, latency, charges: this.charges, known_cost_usd: cost,
+    return { session: this.session, elapsed_s: elapsed, counts: this.counts, peaks: this.peaks, latency, charges: this.charges, known_cost_usd: cost,
       extrapolated_cost_usd: { minute: perMinute, minutes_15: perMinute === null ? null : perMinute * 15,
-        minutes_30: perMinute === null ? null : perMinute * 30 }, timeline: this.timeline };
+        minutes_30: perMinute === null ? null : perMinute * 30 }, timeline: this.timeline, traces: this.traces };
   }
 }
 

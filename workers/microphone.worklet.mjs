@@ -12,6 +12,8 @@ class DuplexMicrophone extends AudioWorkletProcessor {
     this.enabled = true;
     this.credit = 8;
     this.dropped = 0;
+    this.droppedSpeech = 0;
+    this.blockSpeech = false;
     this.phase = 0;
     this.sum = 0;
     this.block = new Float32Array(640);
@@ -22,6 +24,7 @@ class DuplexMicrophone extends AudioWorkletProcessor {
         this.enabled = data;
         this.offset = this.frames = this.phase = this.sum = this.energy = this.loud = this.quiet = 0;
         this.active = false;
+        this.blockSpeech = false;
       }
     };
   }
@@ -34,6 +37,7 @@ class DuplexMicrophone extends AudioWorkletProcessor {
       const at = (currentFrame + i + 1) / sampleRate;
       this.energy += value * value;
       if (++this.frames >= Math.round(sampleRate * 0.02)) this.measure(at);
+      this.blockSpeech ||= this.active || this.loud > 0;
 
       // Integrate fractional input samples across 16 kHz output boundaries.
       const step = 16000 / sampleRate;
@@ -46,11 +50,16 @@ class DuplexMicrophone extends AudioWorkletProcessor {
         if (this.offset === this.block.length) {
           if (this.credit > 0) {
             this.credit--;
-            this.port.postMessage({ type: 'pcm', pcm: this.block, at, dropped: this.dropped }, [this.block.buffer]);
-            this.dropped = 0;
+            this.port.postMessage({ type: 'pcm', pcm: this.block, at, speech: this.blockSpeech,
+              dropped: this.dropped, droppedSpeech: this.droppedSpeech }, [this.block.buffer]);
+            this.dropped = this.droppedSpeech = 0;
             this.block = new Float32Array(640);
-          } else this.dropped++;
+          } else {
+            this.dropped++;
+            if (this.blockSpeech) this.droppedSpeech++;
+          }
           this.offset = 0;
+          this.blockSpeech = false;
         }
       }
       this.phase += remaining;

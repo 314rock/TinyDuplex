@@ -90,7 +90,7 @@ export class Output {
     if (id !== this.id) throw new DOMException('Playback changed', 'AbortError');
   }
 
-  async play(chunks, { signal, onChunk = () => {}, onPlayed = () => {} }) {
+  async play(chunks, { signal, onChunk = () => {}, onScheduled = () => {}, onPlayed = () => {} }) {
     this.stop();
     const id = this.id;
     let previousEnd = null;
@@ -105,6 +105,7 @@ export class Output {
         const gap = previousEnd == null ? null : (context.currentTime - previousEnd) * 1000;
         onChunk(chunk, gap);
         let offset = 0;
+        let scheduled = false;
         while (offset < buffer.duration) {
           await this.wait(signal, id);
           offset = await new Promise(resolve => {
@@ -124,6 +125,10 @@ export class Output {
             };
             source.onended = () => settle(buffer.duration);
             source.start(0, offset);
+            if (!scheduled) {
+              scheduled = true;
+              onScheduled(chunk, performance.now());
+            }
           });
         }
         await this.wait(signal, id);
