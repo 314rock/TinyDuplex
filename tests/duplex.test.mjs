@@ -88,8 +88,26 @@ test('Overlap controller separates acknowledgment, commands, silent noise and ow
   assert.equal(controller.local({ ...state, speech_active: true, current_utterance: 'Ні, зачекай' }, {}, '', 150), 'interruption');
   assert.equal(controller.local({ ...state, current_utterance: '' }, {}, '', 470), 'noise');
   assert.equal(controller.local({ ...state, current_utterance: 'о у гу' }, {}, '', 470), null);
+  assert.equal(controller.local({ ...state, speech_active: true, speech_duration_ms: 440, current_utterance: 'о у гу' }, {}, '', 350), null);
   assert.equal(controller.local({ ...state, current_utterance: 'о у гу' }, {}, '', 1150), 'noise');
   assert.equal(controller.local({ ...state, current_utterance: 'Сьогодні гарна погода' }, { echo: true }, 'Сьогодні гарна погода', 500), 'echo');
+});
+
+test('Echo detected at VAD onset stays an overlap until its ASR text can be cleared', () => {
+  const run = new Duplex({ mode: 'D', duplexProfile: 'F', pace: 'responsive', language: 'uk', eou: .62 }, { update() {} });
+  run.context = { currentTime: 10 };
+  run.reply = { approved: true, started: true, scheduledText: 'Сьогодні гарна погода.' };
+  run.outputState = 'speaking';
+  run.echoWindows = [{ at: 9.94, score: .99 }, { at: 9.98, score: .99 }];
+  run.vad({ active: true, at: 10, edge: 9.96, echoAtGate: true });
+  assert.equal(run.overlap.echo, true);
+  run.asr({ epoch: run.epoch, at: 10, ms: 0, events: [{ type: 'partial', open: [{ text: 'Сьогодні гарна погода.' }] }] });
+  run.reply = null;
+  run.lastSpoken = 'Сьогодні гарна погода.';
+  run.vad({ active: false, at: 10.5, edge: 10.36 });
+  run.tick();
+  assert.equal(run.transcript.text, '');
+  assert.equal(run.metrics.counts.overlap_echo, 1);
 });
 
 test('Ten Ukrainian voices each have 26 opt-in reaction clips with correct PCM duration', async () => {

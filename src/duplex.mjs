@@ -280,8 +280,8 @@ export class Duplex {
   vad({ active, at, edge, echoAtGate }) {
     const now = performance.now();
     const estimate = now - Math.max(0, this.context.currentTime - edge) * 1000;
-    // Ignore assistant's own speaker echo detected by EchoGuard during playback.
-    if (active && this.echoEnabled && (echoAtGate || this.isEchoDominant(at)) && (this.reply?.approved || this.cueAbort)) {
+    const echoStart = active && this.echoEnabled && (echoAtGate || this.isEchoDominant(at));
+    if (echoStart && this.cueAbort && !this.reply?.started) {
       this.metrics.count('echo_vad_suppressed');
       return;
     }
@@ -307,14 +307,16 @@ export class Duplex {
         if (this.reply?.approved) {
           if (!this.reply.started) this.cancelReply('Нова репліка перед відтворенням');
           else if (!this.overlap) {
-            this.overlap = { startedAt: now };
-            // Always soft-pause playback (with click-free fade) so words are never skipped silently.
-            this.output.pause();
-            this.setOutputGain(0.07, 14);
-            this.outputState = 'ducked';
-            this.syncAssistantActive();
-            this.metrics.record('barge_in_main_estimate_ms', now - estimate);
-            this.metrics.event('playback', 'duck');
+            this.overlap = { startedAt: now, echo: echoStart };
+            if (echoStart) this.metrics.count('echo_vad_suppressed');
+            else {
+              this.output.pause();
+              this.setOutputGain(0.07, 14);
+              this.outputState = 'ducked';
+              this.syncAssistantActive();
+              this.metrics.record('barge_in_main_estimate_ms', now - estimate);
+              this.metrics.event('playback', 'duck');
+            }
           }
         } else if (this.echoEnabled && now - (this.lastOutputAt ?? -Infinity) < 260 && !this.overlap) {
           this.overlap = { startedAt: now, tail: true };

@@ -10,13 +10,13 @@ export class InterruptionController {
     const matchesOutput = type === 'noise_or_echo' || (type === 'interruption' && echo &&
       normalized(spoken).includes(normalized(state.current_utterance)));
     if (matchesOutput || (echo && !state.current_utterance)) return state.speech_active ? null : 'echo';
-    if ((type === 'interruption' && (explicit || duration >= 400)) || (!state.speech_active && type === 'acknowledgment')) return type;
+    if ((type === 'interruption' && (explicit || duration >= 550)) || (!state.speech_active && type === 'acknowledgment')) return type;
     if (echo && state.speech_active) return null;
-    if (!state.speech_active && !state.current_utterance && state.pause_ms >= 350) return 'noise';
-    if (elapsed >= (candidate.requested ? 1050 : 750)) {
+    if (!state.speech_active && !state.current_utterance && state.pause_ms >= 400) return 'noise';
+    if (elapsed >= (candidate.requested ? 1450 : 1100)) {
       if (echo) return 'echo';
       if (type === 'acknowledgment') return 'acknowledgment';
-      if (!state.speech_active && duration < 400 && !explicit) return 'noise';
+      if (!state.speech_active && duration < 550 && !explicit) return 'noise';
       return state.current_utterance || state.speech_active ? 'interruption' : 'noise';
     }
     return null;
