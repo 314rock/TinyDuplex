@@ -1,3 +1,4 @@
+// Modified by TinyDuplex for streaming and per-phrase diagnostics.
 import { normalizeSynthesisOptions } from "./runtime.mjs";
 import { IncrementalSegmenter } from "./segmenter.mjs";
 import { resolveProfile } from "./profiles.mjs";

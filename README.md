@@ -34,4 +34,4 @@ v0.2 перевірено у Windows Chrome на синтетичному ауд
 
 ## Ліцензії
 
-Умови використання, версії й атрибуція стороннього коду та моделей наведені окремо. [Ліцензії компонентів](THIRD_PARTY_LICENSES.md) · [Маніфест моделей](models/assets.json)
+Власний код TinyDuplex доступний за [Apache License 2.0](LICENSE). TinyASR і його ваги поширюються за GPL-3.0-or-later, Silero VAD — за MIT, а ваги Supertonic 3 — за BigScience Open RAIL-M. На програмну збірку, що поєднує TinyDuplex із TinyASR, поширюються умови GPLv3 або пізнішої версії. [Ліцензії компонентів і вихідний код](THIRD_PARTY_LICENSES.md)

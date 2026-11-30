@@ -1,3 +1,4 @@
+// Modified by TinyDuplex for browser synthesis timing and streaming.
 import { cachedModelFetch } from "./cache.mjs";
 
 const backends = { float: 0, "w4a8-asym": 1, "w4a8-sym": 2 };

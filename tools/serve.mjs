@@ -7,8 +7,9 @@ import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const port = Number(process.argv[2] ?? 8765);
 const types = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8',
-  '.json': 'application/json', '.wasm': 'application/wasm', '.wav': 'audio/wav', '.gz': 'application/gzip' };
-const allowed = new Set(['index.html', 'styles.css', 'src', 'workers', 'models', 'audio', 'vendor', 'tests']);
+  '.json': 'application/json', '.wasm': 'application/wasm', '.wav': 'audio/wav', '.gz': 'application/gzip',
+  '.zip': 'application/zip', '.txt': 'text/plain; charset=utf-8', '.md': 'text/plain; charset=utf-8', '': 'text/plain; charset=utf-8' };
+const allowed = new Set(['index.html', 'styles.css', 'LICENSE', 'THIRD_PARTY_LICENSES.md', 'src', 'workers', 'models', 'audio', 'vendor', 'tests']);
 const replayAsset = /^replay\/(?:manifest\.json|(?:clean|pause|correction|unfinished|interruption)-\d{2}\.wav)$/;
 
 const server = createServer(async (request, response) => {

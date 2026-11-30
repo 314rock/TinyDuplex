@@ -1,3 +1,4 @@
+// Modified by TinyDuplex to describe the browser synthesis timing fields.
 export type SimdBuild = "simd128" | "relaxed-simd";
 export type SynthesisMode = "float" | "w4a8-asym" | "w4a8-sym";
 export type DenoisingSteps = 5 | 6 | 8;
